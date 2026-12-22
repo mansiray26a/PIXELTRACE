@@ -1,0 +1,160 @@
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from app.database.db import get_db
+from app.models.models import AnalysisSession, AuditLog, EvidenceFile, HistoryEntry, SimilarityResult
+from app.services.evidence_lifecycle import synchronize_evidence_storage
+from app.utils.timezone import as_utc
+
+router = APIRouter(prefix="/api/history", tags=["History"])
+
+
+class DeleteSelectedRequest(BaseModel):
+    entry_ids: list[int] = Field(min_length=1, max_length=500)
+
+
+def _entry_history(entry: HistoryEntry, db: Session) -> dict:
+    evidence = entry.evidence
+    analyses = (
+        db.query(AnalysisSession)
+        .filter(AnalysisSession.created_at >= entry.created_at)
+        .order_by(AnalysisSession.created_at.desc())
+        .all()
+    )
+    analysis_history = []
+    for analysis in analyses:
+        comparisons = (
+            db.query(SimilarityResult)
+            .filter(
+                SimilarityResult.analysis_id == analysis.id,
+                or_(
+                    SimilarityResult.evidence_a_id == evidence.id,
+                    SimilarityResult.evidence_b_id == evidence.id,
+                ),
+            )
+            .order_by(SimilarityResult.id)
+            .all()
+        )
+        matches = []
+        for comparison in comparisons:
+            peer_id = (
+                comparison.evidence_b_id
+                if comparison.evidence_a_id == evidence.id
+                else comparison.evidence_a_id
+            )
+            peer = db.get(EvidenceFile, peer_id)
+            if not peer:
+                raise HTTPException(500, "A referenced comparison evidence record is missing")
+            matches.append({
+                "evidence_id": peer.id,
+                "filename": peer.original_name,
+                "classification": comparison.classification,
+                "hamming_distance": comparison.hamming_distance,
+                "similarity_percent": comparison.similarity_percent,
+            })
+        analysis_history.append({
+            "analysis_id": analysis.id,
+            "status": analysis.status,
+            "created_at": as_utc(analysis.created_at),
+            "completed_at": as_utc(analysis.completed_at),
+            "matches": matches,
+        })
+
+    return {
+        "entry_id": entry.id,
+        "evidence_id": evidence.id,
+        "filename": evidence.original_name,
+        "uploaded_at": as_utc(entry.created_at),
+        "sha256": evidence.sha256,
+        "sha256_status": "recorded" if evidence.sha256 else "missing",
+        "analysis_status": analysis_history[0]["status"] if analysis_history else "not_analyzed",
+        "analysis_history": analysis_history,
+        "similarity_results": analysis_history[0]["matches"] if analysis_history else [],
+    }
+
+
+@router.get("")
+def list_history(
+    search: str = Query(default="", max_length=255),
+    db: Session = Depends(get_db),
+):
+    synchronize_evidence_storage(db)
+    all_total = (
+        db.query(HistoryEntry)
+        .join(EvidenceFile, EvidenceFile.id == HistoryEntry.evidence_id)
+        .filter(
+            HistoryEntry.deleted_at.is_(None),
+            EvidenceFile.storage_status == "active",
+        )
+        .count()
+    )
+    query = (
+        db.query(HistoryEntry)
+        .join(EvidenceFile, EvidenceFile.id == HistoryEntry.evidence_id)
+        .filter(
+            HistoryEntry.deleted_at.is_(None),
+            EvidenceFile.storage_status == "active",
+        )
+        .order_by(HistoryEntry.created_at.desc(), HistoryEntry.id.desc())
+    )
+    search = search.strip()
+    if search:
+        query = query.filter(EvidenceFile.original_name.ilike(f"%{search}%"))
+    entries = query.all()
+    return {
+        "total": len(entries),
+        "all_total": all_total,
+        "items": [_entry_history(entry, db) for entry in entries],
+    }
+
+
+@router.delete("/selected")
+def delete_selected_history(payload: DeleteSelectedRequest, db: Session = Depends(get_db)):
+    synchronize_evidence_storage(db)
+    entry_ids = set(payload.entry_ids)
+    entries = (
+        db.query(HistoryEntry)
+        .join(EvidenceFile, EvidenceFile.id == HistoryEntry.evidence_id)
+        .filter(HistoryEntry.id.in_(entry_ids), HistoryEntry.deleted_at.is_(None))
+        .filter(EvidenceFile.storage_status == "active")
+        .all()
+    )
+    if len(entries) != len(entry_ids):
+        raise HTTPException(404, "One or more selected history records were not found")
+
+    deleted_at = datetime.now(timezone.utc)
+    for entry in entries:
+        entry.deleted_at = deleted_at
+    db.add(AuditLog(
+        action="history_entries_deleted",
+        details=f"Deleted history entries {sorted(entry_ids)}; original evidence files were retained",
+    ))
+    db.commit()
+    return {"deleted": len(entries), "evidence_files_deleted": 0}
+
+
+@router.delete("")
+def clear_history(db: Session = Depends(get_db)):
+    synchronize_evidence_storage(db)
+    entries = (
+        db.query(HistoryEntry)
+        .join(EvidenceFile, EvidenceFile.id == HistoryEntry.evidence_id)
+        .filter(
+            HistoryEntry.deleted_at.is_(None),
+            EvidenceFile.storage_status == "active",
+        )
+        .all()
+    )
+    deleted_at = datetime.now(timezone.utc)
+    for entry in entries:
+        entry.deleted_at = deleted_at
+    db.add(AuditLog(
+        action="history_cleared",
+        details=f"Cleared {len(entries)} history entries; original evidence files were retained",
+    ))
+    db.commit()
+    return {"deleted": len(entries), "evidence_files_deleted": 0}

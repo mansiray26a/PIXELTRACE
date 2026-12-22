@@ -1,0 +1,282 @@
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi import Query
+from pydantic import BaseModel, Field
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.database.db import get_db
+from app.models.models import (
+    AnalysisEvidenceHistory,
+    AnalysisHistoryRecord,
+    AnalysisPairHistory,
+    AnalysisSession,
+    AuditActivityArchive,
+    AuditLog,
+    EvidenceFile,
+    EvidenceLifecycleEvent,
+    SimilarityResult,
+)
+from app.services.audit_activity import archive_activity
+from app.services.evidence_lifecycle import synchronize_evidence_storage
+from app.utils.timezone import as_utc
+
+router = APIRouter(prefix="/api/dashboard", tags=["Dashboard"])
+ACTIVITY_LIMIT = 8
+DISPLAY_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+
+
+class ArchiveSelectedActivityRequest(BaseModel):
+    audit_ids: list[int] = Field(min_length=1, max_length=ACTIVITY_LIMIT)
+
+
+def visible_activity_query(db: Session):
+    archived_ids = db.query(AuditActivityArchive.audit_log_id)
+    return (
+        db.query(AuditLog)
+        .filter(~AuditLog.id.in_(archived_ids))
+        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+    )
+
+
+@router.get("/statistics")
+def dashboard_statistics(
+    analysis_scope: Literal["latest", "all"] = Query(default="latest"),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(400, "start_date cannot be after end_date")
+
+    start_at = (
+        datetime.combine(start_date, time.min, tzinfo=DISPLAY_TIME_ZONE).astimezone(timezone.utc)
+        if start_date
+        else None
+    )
+    end_at = (
+        datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=DISPLAY_TIME_ZONE).astimezone(timezone.utc)
+        if end_date
+        else None
+    )
+    synchronize_evidence_storage(db)
+
+    active_evidence = (
+        db.query(EvidenceFile)
+        .filter(EvidenceFile.storage_status == "active")
+        .all()
+    )
+    active_ids = {item.id for item in active_evidence}
+    total_uploaded = len(active_evidence)
+    unique_contents = len({item.sha256 for item in active_evidence if item.sha256})
+
+    analysis_query = db.query(AnalysisSession).filter(AnalysisSession.status == "completed")
+    if start_at:
+        analysis_query = analysis_query.filter(AnalysisSession.created_at >= start_at)
+    if end_at:
+        analysis_query = analysis_query.filter(AnalysisSession.created_at < end_at)
+    sessions = analysis_query.order_by(
+        AnalysisSession.created_at.desc(),
+        AnalysisSession.id.desc(),
+    ).all()
+    selected_sessions = sessions[:1] if analysis_scope == "latest" else sessions
+    analysis_ids = [session.id for session in selected_sessions]
+    exact_pairs = set()
+    near_pairs = set()
+    if analysis_ids:
+        results = (
+            db.query(SimilarityResult)
+            .filter(SimilarityResult.analysis_id.in_(analysis_ids))
+            .all()
+        )
+        for result in results:
+            if result.evidence_a_id not in active_ids or result.evidence_b_id not in active_ids:
+                continue
+            pair = tuple(sorted((result.evidence_a_id, result.evidence_b_id)))
+            if result.classification == "exact_duplicate":
+                exact_pairs.add(pair)
+            elif result.classification == "potential_near_duplicate":
+                near_pairs.add(pair)
+    near_pairs.difference_update(exact_pairs)
+
+    uploaded_event_count = db.query(EvidenceLifecycleEvent).filter(
+        EvidenceLifecycleEvent.event_type == "uploaded"
+    ).count()
+    uploaded_audit_count = db.query(AuditLog).filter(AuditLog.action == "file_uploaded").count()
+    total_files_ever_uploaded = max(uploaded_event_count, uploaded_audit_count)
+    deleted_event_count = db.query(EvidenceLifecycleEvent).filter(
+        EvidenceLifecycleEvent.event_type == "permanently_deleted"
+    ).count()
+    deleted_audit_count = db.query(AuditLog).filter(
+        AuditLog.action == "evidence_permanently_deleted"
+    ).count()
+    total_files_permanently_deleted = max(deleted_event_count, deleted_audit_count)
+    analyses_audit_count = db.query(AuditLog).filter(
+        AuditLog.action == "analysis_completed"
+    ).count()
+    analyses_history_count = db.query(AnalysisHistoryRecord).count()
+    total_analyses_performed = max(analyses_audit_count, analyses_history_count)
+
+    historical_exact_pairs = set()
+    historical_near_pairs = set()
+    for pair_record in db.query(AnalysisPairHistory).all():
+        pair = tuple(sorted((pair_record.evidence_a_id, pair_record.evidence_b_id)))
+        if pair_record.classification == "exact_duplicate":
+            historical_exact_pairs.add(pair)
+        elif pair_record.classification == "potential_near_duplicate":
+            historical_near_pairs.add(pair)
+    historical_near_pairs.difference_update(historical_exact_pairs)
+
+    total_unique_evidence_processed = db.query(
+        func.count(func.distinct(AnalysisEvidenceHistory.evidence_id))
+    ).scalar() or 0
+    incomplete_run_count = db.query(AnalysisHistoryRecord).filter(
+        AnalysisHistoryRecord.evidence_set_complete.is_(False)
+    ).count()
+    unrecorded_legacy_runs = max(0, total_analyses_performed - analyses_history_count)
+    pair_history_complete = unrecorded_legacy_runs == 0
+    evidence_history_complete = pair_history_complete and incomplete_run_count == 0
+    latest_analysis_id = sessions[0].id if sessions else None
+    latest_analysis = (
+        db.query(AnalysisSession)
+        .order_by(AnalysisSession.created_at.desc(), AnalysisSession.id.desc())
+        .first()
+    )
+    if latest_analysis:
+        analysis_history = db.get(AnalysisHistoryRecord, latest_analysis.id)
+        analyzed_evidence_ids = [
+            evidence_id
+            for (evidence_id,) in db.query(AnalysisEvidenceHistory.evidence_id)
+            .filter(AnalysisEvidenceHistory.analysis_id == latest_analysis.id)
+            .all()
+        ]
+        analyzed_evidence = (
+            db.query(EvidenceFile)
+            .filter(EvidenceFile.id.in_(analyzed_evidence_ids))
+            .all()
+            if analyzed_evidence_ids
+            else []
+        )
+        current_analysis = {
+            "analysis_id": latest_analysis.id,
+            "images_included": latest_analysis.total_images,
+            "exact_duplicate_pairs": latest_analysis.exact_duplicate_count,
+            "potential_near_duplicate_pairs": latest_analysis.near_duplicate_count,
+            "unique_images_analysed": len({item.sha256 for item in analyzed_evidence if item.sha256}),
+            "unique_images_complete": bool(
+                analysis_history
+                and analysis_history.evidence_set_complete
+                and len(analyzed_evidence) == latest_analysis.total_images
+            ),
+            "analysis_datetime": as_utc(latest_analysis.completed_at or latest_analysis.created_at),
+            "status": latest_analysis.status,
+        }
+    else:
+        current_analysis = {
+            "analysis_id": None,
+            "images_included": 0,
+            "exact_duplicate_pairs": 0,
+            "potential_near_duplicate_pairs": 0,
+            "unique_images_analysed": 0,
+            "unique_images_complete": True,
+            "analysis_datetime": None,
+            "status": "not_started",
+        }
+
+    return {
+        "analysis_scope": analysis_scope,
+        "start_date": start_date,
+        "end_date": end_date,
+        "updated_at": as_utc(datetime.now(timezone.utc)),
+        "current_workspace": {
+            "current_uploaded_files": total_uploaded,
+            "current_unique_image_contents": unique_contents,
+            "current_exact_duplicate_pairs": len(exact_pairs),
+            "current_potential_near_duplicate_pairs": len(near_pairs),
+            "analysis_runs_count": len(selected_sessions),
+            "latest_analysis_id": latest_analysis_id,
+        },
+        "current_analysis": current_analysis,
+        "overall": {
+            "total_files_ever_uploaded": total_files_ever_uploaded,
+            "total_analyses_performed": total_analyses_performed,
+            "total_exact_duplicate_pairs_detected": len(historical_exact_pairs),
+            "total_potential_near_duplicate_pairs_detected": len(historical_near_pairs),
+            "total_files_permanently_deleted": total_files_permanently_deleted,
+            "total_unique_evidence_records_processed": total_unique_evidence_processed,
+            "pair_history_complete": pair_history_complete,
+            "evidence_history_complete": evidence_history_complete,
+            "unrecorded_legacy_analyses": unrecorded_legacy_runs,
+            "incomplete_legacy_evidence_runs": incomplete_run_count,
+        },
+        # Retain the previous response keys for existing API clients.
+        "total_uploaded": total_uploaded,
+        "exact_duplicate_pairs": len(exact_pairs),
+        "potential_near_duplicate_pairs": len(near_pairs),
+        "unique_image_contents": unique_contents,
+        "analysis_runs_count": len(selected_sessions),
+        "latest_analysis_id": latest_analysis_id,
+    }
+
+
+@router.get("")
+def dashboard_summary(db: Session = Depends(get_db)):
+    synchronize_evidence_storage(db)
+    latest = db.query(AnalysisSession).order_by(AnalysisSession.created_at.desc()).first()
+    activity = visible_activity_query(db).limit(ACTIVITY_LIMIT).all()
+    active_evidence = (
+        db.query(EvidenceFile)
+        .filter(EvidenceFile.storage_status == "active")
+        .all()
+    )
+    return {
+        "total_files": len(active_evidence),
+        "unique_images": len({item.sha256 for item in active_evidence if item.sha256}),
+        "exact_duplicate_count": latest.exact_duplicate_count if latest else 0,
+        "near_duplicate_count": latest.near_duplicate_count if latest else 0,
+        "latest_analysis_id": latest.id if latest else None,
+        "latest_analysis_at": as_utc(latest.completed_at) if latest else None,
+        "activity": [
+            {
+                "id": item.id,
+                "action": item.action,
+                "details": item.details,
+                "created_at": as_utc(item.created_at),
+            }
+            for item in activity
+        ],
+    }
+
+
+@router.post("/activity/archive-selected")
+def archive_selected_activity(
+    payload: ArchiveSelectedActivityRequest,
+    db: Session = Depends(get_db),
+):
+    selected_ids = set(payload.audit_ids)
+    visible_ids = {
+        entry.id for entry in visible_activity_query(db).limit(ACTIVITY_LIMIT).all()
+    }
+    if not selected_ids.issubset(visible_ids):
+        raise HTTPException(404, "One or more selected activity entries are no longer visible")
+    entries = db.query(AuditLog).filter(AuditLog.id.in_(selected_ids)).all()
+    record = archive_activity(db, entries, "archive_selected_activity")
+    return {
+        "archived": record.target_count,
+        "administrative_record_id": record.id,
+        "audit_records_preserved": True,
+    }
+
+
+@router.post("/activity/archive-visible")
+def archive_visible_activity(db: Session = Depends(get_db)):
+    entries = visible_activity_query(db).all()
+    record = archive_activity(db, entries, "clear_visible_activity")
+    return {
+        "archived": record.target_count,
+        "administrative_record_id": record.id,
+        "audit_records_preserved": True,
+    }

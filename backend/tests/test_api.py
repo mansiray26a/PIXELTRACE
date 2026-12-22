@@ -1,0 +1,559 @@
+from io import BytesIO
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image, PngImagePlugin
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import app.main as main_module
+from app.core.config import settings
+from app.database.db import Base, get_db
+from app.main import app
+from app.models.models import (
+    AnalysisEvidenceHistory,
+    AnalysisHistoryRecord,
+    AnalysisPairHistory,
+    AuditActivityArchive,
+    AuditAdministrationRecord,
+    AuditLog,
+    EvidenceFile,
+    EvidenceLifecycleEvent,
+    ImageHashRecord,
+)
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    testing_sessions = sessionmaker(autoflush=False, autocommit=False, bind=engine)
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path / "uploads"))
+    monkeypatch.setattr("app.main.engine", engine)
+    monkeypatch.setattr("app.main.SessionLocal", testing_sessions)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = testing_sessions()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
+    engine.dispose()
+
+
+def image_bytes(metadata_text=None):
+    image = Image.new("RGB", (96, 96))
+    for y in range(96):
+        for x in range(96):
+            image.putpixel((x, y), (x * 2, y * 2, (x + y) % 256))
+    output = BytesIO()
+    pnginfo = PngImagePlugin.PngInfo()
+    if metadata_text:
+        pnginfo.add_text("comment", metadata_text)
+    image.save(output, format="PNG", pnginfo=pnginfo)
+    return output.getvalue()
+
+
+def test_health_cors_multi_upload_analysis_and_report(client):
+    plain = image_bytes()
+    metadata_variant = image_bytes("same visual pixels")
+    response = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("first.png", plain, "image/png")),
+            ("files", ("exact-copy.png", plain, "image/png")),
+            ("files", ("near-copy.png", metadata_variant, "image/png")),
+        ],
+    )
+    assert response.status_code == 200
+    assert response.json()["uploaded"] == 3
+
+    listing = client.get("/api/files")
+    assert listing.status_code == 200
+    assert len(listing.json()) == 3
+    assert listing.json()[0]["phash"]
+    assert listing.json()[0]["created_at"].endswith("+00:00")
+    assert client.get(f"/api/files/{listing.json()[0]['id']}/image").status_code == 200
+    initial_history = client.get("/api/history")
+    assert initial_history.status_code == 200
+    assert initial_history.json()["total"] == 3
+    assert initial_history.json()["items"][0]["sha256_status"] == "recorded"
+    assert initial_history.json()["items"][0]["analysis_status"] == "not_analyzed"
+    filtered_history = client.get("/api/history", params={"search": "first"})
+    assert filtered_history.json()["total"] == 1
+    assert filtered_history.json()["all_total"] == 3
+
+    analysis = client.post("/api/analysis/run", json={"hash_size": 8, "near_duplicate_threshold": 10})
+    assert analysis.status_code == 200
+    result = analysis.json()
+    assert result["exact_duplicate_count"] == 1
+    assert result["near_duplicate_count"] >= 1
+    assert result["created_at"].endswith("+00:00")
+    assert result["completed_at"].endswith("+00:00")
+    assert any(pair["hamming_distance"] == 0 for pair in result["results"])
+    assert client.get(f"/api/analysis/{result['id']}").status_code == 200
+    updated_history = client.get("/api/history").json()
+    assert all(item["analysis_status"] == "completed" for item in updated_history["items"])
+    assert any(item["similarity_results"] for item in updated_history["items"])
+
+    dashboard = client.get("/api/dashboard")
+    assert dashboard.json()["total_files"] == 3
+    assert dashboard.json()["unique_images"] == 2
+    assert dashboard.json()["exact_duplicate_count"] == 1
+    assert dashboard.json()["activity"]
+
+    report = client.get(f"/api/reports/{result['id']}")
+    assert report.status_code == 200
+    assert report.headers["content-type"] == "application/pdf"
+    assert report.content.startswith(b"%PDF")
+
+    selected_entry_id = updated_history["items"][0]["entry_id"]
+    removed = client.request(
+        "DELETE",
+        "/api/history/selected",
+        json={"entry_ids": [selected_entry_id]},
+    )
+    assert removed.status_code == 200
+    assert removed.json() == {"deleted": 1, "evidence_files_deleted": 0}
+    assert client.get("/api/history").json()["total"] == 2
+    assert len(client.get("/api/files").json()) == 3
+    assert client.get(f"/api/files/{listing.json()[0]['id']}/image").status_code == 200
+
+    cleared = client.delete("/api/history")
+    assert cleared.status_code == 200
+    assert cleared.json() == {"deleted": 2, "evidence_files_deleted": 0}
+    assert client.get("/api/history").json()["items"] == []
+    assert len(client.get("/api/files").json()) == 3
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert client.options(
+        "/api/health",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "GET",
+        },
+    ).headers["access-control-allow-origin"] == "http://localhost:5173"
+    audit_actions = [event["action"] for event in client.get("/api/dashboard").json()["activity"]]
+    assert "history_entries_deleted" in audit_actions
+    assert "history_cleared" in audit_actions
+
+
+def test_upload_rejects_non_image_and_rolls_back_partial_files(client):
+    response = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("safe.png", image_bytes(), "image/png")),
+            ("files", ("not-image.png", b"not an image", "image/png")),
+        ],
+    )
+    assert response.status_code == 400
+    assert client.get("/api/files").json() == []
+
+
+def test_dashboard_activity_archives_preserve_original_audit_records(client):
+    with main_module.SessionLocal() as db:
+        db.add_all([
+            AuditLog(action=f"test_activity_{index}", details="Original audit record")
+            for index in range(3)
+        ])
+        db.commit()
+
+    original_feed = client.get("/api/dashboard").json()["activity"]
+    assert len(original_feed) == 3
+    selected_id = original_feed[0]["id"]
+
+    selected_archive = client.post(
+        "/api/dashboard/activity/archive-selected",
+        json={"audit_ids": [selected_id]},
+    )
+    assert selected_archive.status_code == 200
+    assert selected_archive.json()["audit_records_preserved"] is True
+    assert selected_archive.json()["archived"] == 1
+    assert selected_id not in {
+        item["id"] for item in client.get("/api/dashboard").json()["activity"]
+    }
+
+    clear_archive = client.post("/api/dashboard/activity/archive-visible", json={})
+    assert clear_archive.status_code == 200
+    assert clear_archive.json()["archived"] == 2
+    assert client.get("/api/dashboard").json()["activity"] == []
+
+    with main_module.SessionLocal() as db:
+        assert db.query(AuditLog).count() == 3
+        assert db.query(AuditActivityArchive).count() == 3
+        admin_records = db.query(AuditAdministrationRecord).order_by(
+            AuditAdministrationRecord.id
+        ).all()
+        assert [record.action for record in admin_records] == [
+            "archive_selected_activity",
+            "clear_visible_activity",
+        ]
+        assert [record.target_count for record in admin_records] == [1, 2]
+
+
+def test_analysis_history_deletion_and_selected_evidence_preserve_evidence(client):
+    upload = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("first.png", image_bytes(), "image/png")),
+            ("files", ("copy.png", image_bytes(), "image/png")),
+        ],
+    )
+    assert upload.status_code == 200
+    files_before = client.get("/api/files").json()
+    file_ids = [item["id"] for item in files_before]
+    original_hashes = {item["id"]: item["sha256"] for item in files_before}
+
+    first = client.post("/api/analysis/run", json={"evidence_ids": file_ids})
+    second = client.post("/api/analysis/run", json={"evidence_ids": file_ids[:1]})
+    assert first.status_code == second.status_code == 200
+    assert first.json()["total_images"] == 2
+    assert second.json()["total_images"] == 1
+
+    history = client.get("/api/analysis").json()
+    assert [item["id"] for item in history] == [second.json()["id"], first.json()["id"]]
+    assert history[1]["average_similarity_percent"] == 100.0
+
+    selected_delete = client.request(
+        "DELETE",
+        "/api/analysis/selected",
+        json={"analysis_ids": [first.json()["id"]]},
+    )
+    assert selected_delete.status_code == 200
+    assert selected_delete.json()["evidence_files_deleted"] == 0
+    assert [item["id"] for item in client.get("/api/analysis").json()] == [second.json()["id"]]
+
+    third = client.post("/api/analysis/run", json={"evidence_ids": file_ids})
+    previous_delete = client.delete("/api/analysis/previous")
+    assert previous_delete.status_code == 200
+    assert previous_delete.json()["deleted_sessions"] == 1
+    assert [item["id"] for item in client.get("/api/analysis").json()] == [third.json()["id"]]
+
+    fourth = client.post("/api/analysis/run", json={"evidence_ids": file_ids[:1]})
+    individual_delete = client.delete(f"/api/analysis/{third.json()['id']}")
+    assert individual_delete.status_code == 200
+    assert [item["id"] for item in client.get("/api/analysis").json()] == [fourth.json()["id"]]
+
+    fifth = client.post("/api/analysis/run", json={"evidence_ids": file_ids})
+    all_delete = client.delete("/api/analysis")
+    assert all_delete.status_code == 200
+    assert all_delete.json()["deleted_sessions"] == 2
+    assert client.get("/api/analysis").json() == []
+    assert {
+        item["id"]: item["sha256"] for item in client.get("/api/files").json()
+    } == original_hashes
+    post_delete_statistics = client.get("/api/dashboard/statistics").json()
+    assert post_delete_statistics["total_uploaded"] == 2
+    assert post_delete_statistics["unique_image_contents"] == 1
+    assert post_delete_statistics["exact_duplicate_pairs"] == 0
+
+    with main_module.SessionLocal() as db:
+        deletion_actions = {
+            entry.action
+            for entry in db.query(AuditLog).all()
+            if entry.action in {
+                "analysis_sessions_deleted",
+                "previous_analysis_sessions_cleared",
+                "analysis_session_deleted",
+                "all_analysis_sessions_cleared",
+            }
+        }
+        assert deletion_actions == {
+            "analysis_sessions_deleted",
+            "previous_analysis_sessions_cleared",
+            "analysis_session_deleted",
+            "all_analysis_sessions_cleared",
+        }
+        assert db.query(AuditLog).filter(AuditLog.action == "analysis_completed").count() == 5
+
+
+def test_dashboard_statistics_use_database_pairs_and_ignore_archived_activity(client):
+    upload = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("first.png", image_bytes(), "image/png")),
+            ("files", ("copy.png", image_bytes(), "image/png")),
+            ("files", ("metadata-copy.png", image_bytes("same pixels"), "image/png")),
+        ],
+    )
+    assert upload.status_code == 200
+    evidence_ids = [item["id"] for item in client.get("/api/files").json()]
+    first = client.post("/api/analysis/run", json={"evidence_ids": evidence_ids})
+    second = client.post("/api/analysis/run", json={"evidence_ids": evidence_ids})
+    assert first.status_code == second.status_code == 200
+
+    latest = client.get("/api/dashboard/statistics", params={"analysis_scope": "latest"}).json()
+    all_runs = client.get("/api/dashboard/statistics", params={"analysis_scope": "all"}).json()
+    assert latest["total_uploaded"] == 3
+    assert latest["unique_image_contents"] == 2
+    assert latest["exact_duplicate_pairs"] == 1
+    assert all_runs["analysis_runs_count"] == 2
+    assert all_runs["exact_duplicate_pairs"] == 1
+    assert all_runs["potential_near_duplicate_pairs"] == latest["potential_near_duplicate_pairs"]
+    assert latest["total_uploaded"] == all_runs["total_uploaded"]
+    range_dates = [
+        datetime.fromisoformat(item["created_at"])
+        .astimezone(ZoneInfo("Asia/Kolkata"))
+        .date()
+        for item in client.get("/api/files").json()
+    ]
+    range_dates.extend(
+        datetime.fromisoformat(result.json()["created_at"])
+        .astimezone(ZoneInfo("Asia/Kolkata"))
+        .date()
+        for result in (first, second)
+    )
+    date_filtered = client.get(
+        "/api/dashboard/statistics",
+        params={
+            "start_date": min(range_dates).isoformat(),
+            "end_date": max(range_dates).isoformat(),
+            "analysis_scope": "all",
+        },
+    ).json()
+    assert date_filtered["total_uploaded"] == 3
+    assert date_filtered["analysis_runs_count"] == 2
+
+    empty_range = client.get(
+        "/api/dashboard/statistics",
+        params={"start_date": "2099-01-01", "end_date": "2099-01-31"},
+    ).json()
+    assert empty_range["total_uploaded"] == 3
+    assert empty_range["analysis_runs_count"] == 0
+    assert client.get(
+        "/api/dashboard/statistics",
+        params={"start_date": "2026-02-01", "end_date": "2026-01-01"},
+    ).status_code == 400
+
+    client.post("/api/dashboard/activity/archive-visible", json={})
+    after_clear = client.get("/api/dashboard/statistics", params={"analysis_scope": "all"}).json()
+    all_runs.pop("updated_at")
+    after_clear.pop("updated_at")
+    assert after_clear == all_runs
+
+
+def test_current_and_lifetime_statistics_survive_permanent_evidence_and_analysis_deletion(client):
+    seven_upload = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", (f"initial-{index}.png", image_bytes(), "image/png"))
+            for index in range(7)
+        ],
+    )
+    assert seven_upload.status_code == 200
+    stats = client.get("/api/dashboard/statistics").json()
+    assert stats["current_workspace"]["current_uploaded_files"] == 7
+    assert stats["current_workspace"]["current_unique_image_contents"] == 1
+    assert stats["overall"]["total_files_ever_uploaded"] == 7
+
+    evidence_ids = [item["id"] for item in client.get("/api/files").json()]
+    missing_confirmation = client.request(
+        "DELETE",
+        "/api/files/permanent",
+        json={"evidence_ids": evidence_ids},
+    )
+    assert missing_confirmation.status_code == 400
+
+    deleted = client.request(
+        "DELETE",
+        "/api/files/permanent",
+        json={
+            "evidence_ids": evidence_ids,
+            "confirm_permanent_deletion": True,
+        },
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] == 7
+    assert deleted.json()["evidence_records_preserved"] is True
+    assert client.get("/api/files").json() == []
+    tombstones = client.get("/api/files", params={"include_inactive": True}).json()
+    assert len(tombstones) == 7
+    assert all(item["storage_status"] == "deleted" for item in tombstones)
+    stats = client.get("/api/dashboard/statistics").json()
+    assert stats["current_workspace"]["current_uploaded_files"] == 0
+    assert stats["current_workspace"]["current_unique_image_contents"] == 0
+    assert stats["current_workspace"]["current_exact_duplicate_pairs"] == 0
+    assert stats["current_workspace"]["current_potential_near_duplicate_pairs"] == 0
+    assert stats["overall"]["total_files_ever_uploaded"] == 7
+    assert stats["overall"]["total_files_permanently_deleted"] == 7
+    with main_module.SessionLocal() as db:
+        assert db.query(EvidenceFile).count() == 7
+        assert db.query(ImageHashRecord).count() == 7
+
+    three_upload = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", (f"new-{index}.png", image_bytes(), "image/png"))
+            for index in range(3)
+        ],
+    )
+    assert three_upload.status_code == 200
+    stats = client.get("/api/dashboard/statistics").json()
+    assert stats["current_workspace"]["current_uploaded_files"] == 3
+    assert stats["overall"]["total_files_ever_uploaded"] == 10
+    assert stats["overall"]["total_files_permanently_deleted"] == 7
+
+    analysis = client.post("/api/analysis/run", json={})
+    assert analysis.status_code == 200
+    assert analysis.json()["exact_duplicate_count"] == 3
+    stats = client.get("/api/dashboard/statistics").json()
+    assert stats["current_workspace"]["current_exact_duplicate_pairs"] == 3
+    assert stats["overall"]["total_analyses_performed"] == 1
+    assert stats["overall"]["total_exact_duplicate_pairs_detected"] == 3
+    assert stats["overall"]["total_unique_evidence_records_processed"] == 3
+
+    deleted_analysis = client.delete(f"/api/analysis/{analysis.json()['id']}")
+    assert deleted_analysis.status_code == 200
+    stats_after_analysis_delete = client.get("/api/dashboard/statistics").json()
+    assert stats_after_analysis_delete["current_workspace"]["current_uploaded_files"] == 3
+    assert stats_after_analysis_delete["current_workspace"]["current_exact_duplicate_pairs"] == 0
+    assert stats_after_analysis_delete["overall"]["total_analyses_performed"] == 1
+    assert stats_after_analysis_delete["overall"]["total_exact_duplicate_pairs_detected"] == 3
+    assert stats_after_analysis_delete["overall"]["total_unique_evidence_records_processed"] == 3
+
+    client.post("/api/dashboard/activity/archive-visible", json={})
+    stats_after_activity_clear = client.get("/api/dashboard/statistics").json()
+    assert stats_after_activity_clear["current_workspace"] == stats_after_analysis_delete["current_workspace"]
+    assert stats_after_activity_clear["overall"] == stats_after_analysis_delete["overall"]
+
+    new_evidence_ids = [item["id"] for item in client.get("/api/files").json()]
+    final_delete = client.request(
+        "DELETE",
+        "/api/files/permanent",
+        json={
+            "evidence_ids": new_evidence_ids,
+            "confirm_permanent_deletion": True,
+        },
+    )
+    assert final_delete.status_code == 200
+    stats_after_final_delete = client.get("/api/dashboard/statistics").json()
+    assert stats_after_final_delete["current_workspace"]["current_uploaded_files"] == 0
+    assert stats_after_final_delete["current_workspace"]["current_exact_duplicate_pairs"] == 0
+    assert stats_after_final_delete["overall"]["total_files_ever_uploaded"] == 10
+    assert stats_after_final_delete["overall"]["total_files_permanently_deleted"] == 10
+    assert stats_after_final_delete["overall"]["total_exact_duplicate_pairs_detected"] == 3
+    assert stats_after_final_delete["overall"]["total_unique_evidence_records_processed"] == 3
+
+    with main_module.SessionLocal() as db:
+        assert db.query(AnalysisHistoryRecord).count() == 1
+        assert db.query(AnalysisEvidenceHistory).count() == 3
+        assert db.query(AnalysisPairHistory).count() == 3
+        assert db.query(EvidenceLifecycleEvent).filter(
+            EvidenceLifecycleEvent.event_type == "permanently_deleted"
+        ).count() == 10
+        assert db.query(AuditLog).filter(
+            AuditLog.action == "evidence_permanently_deleted"
+        ).count() == 10
+
+
+def test_missing_payload_is_flagged_and_excluded_without_deleting_forensic_records(client):
+    upload = client.post(
+        "/api/files/upload",
+        files=[("files", ("missing-later.png", image_bytes(), "image/png"))],
+    )
+    assert upload.status_code == 200
+    evidence_id = client.get("/api/files").json()[0]["id"]
+
+    with main_module.SessionLocal() as db:
+        evidence = db.get(EvidenceFile, evidence_id)
+        payload_path = evidence.stored_path
+        retained_hash = evidence.sha256
+    Path(payload_path).unlink()
+
+    stats = client.get("/api/dashboard/statistics").json()
+    assert stats["current_workspace"]["current_uploaded_files"] == 0
+    assert stats["current_workspace"]["current_unique_image_contents"] == 0
+    assert stats["overall"]["total_files_ever_uploaded"] == 1
+    inactive = client.get("/api/files", params={"include_inactive": True}).json()[0]
+    assert inactive["storage_status"] == "missing"
+    with main_module.SessionLocal() as db:
+        evidence = db.get(EvidenceFile, evidence_id)
+        assert evidence.sha256 == retained_hash
+        assert db.query(ImageHashRecord).filter(
+            ImageHashRecord.evidence_id == evidence_id
+        ).one()
+        assert db.query(EvidenceLifecycleEvent).filter(
+            EvidenceLifecycleEvent.event_type == "permanently_deleted"
+        ).count() == 0
+        assert db.query(AuditLog).filter(
+            AuditLog.action == "evidence_storage_missing"
+        ).count() == 1
+
+
+def test_lifetime_pair_totals_deduplicate_repeated_analysis_sessions(client):
+    client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("first.png", image_bytes(), "image/png")),
+            ("files", ("copy.png", image_bytes(), "image/png")),
+        ],
+    )
+    first = client.post("/api/analysis/run", json={})
+    second = client.post("/api/analysis/run", json={})
+    assert first.status_code == second.status_code == 200
+    stats = client.get("/api/dashboard/statistics", params={"analysis_scope": "all"}).json()
+    assert stats["overall"]["total_analyses_performed"] == 2
+    assert stats["overall"]["total_exact_duplicate_pairs_detected"] == 1
+    assert stats["overall"]["total_unique_evidence_records_processed"] == 2
+
+
+def test_original_vs_copy_assessment_requires_and_records_documented_source(client):
+    upload = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("source.png", image_bytes(), "image/png")),
+            ("files", ("derived.png", image_bytes("different metadata"), "image/png")),
+        ],
+    )
+    assert upload.status_code == 200
+    files = client.get("/api/files").json()
+    first_id, second_id = [item["id"] for item in files]
+
+    comparison = client.get(f"/api/provenance/compare/{first_id}/{second_id}")
+    assert comparison.status_code == 200
+    assert comparison.json()["findings"]["sha256_identical"] is False
+    assert comparison.json()["findings"]["phash_hamming_distance"] == 0
+    assert comparison.json()["images"][0]["source_filesystem_timestamp"] is None
+
+    assessment_payload = {
+        "evidence_a_id": first_id,
+        "evidence_b_id": second_id,
+        "classification": "verified_provenance",
+        "investigator": "Investigator A",
+        "decision_notes": "Archive entry matched and acquisition record reviewed.",
+    }
+    missing_source = client.post("/api/provenance/assessments", json=assessment_payload)
+    assert missing_source.status_code == 400
+
+    assessment_payload.update({
+        "source_evidence_id": first_id,
+        "trusted_source_reference": "Archive record AR-42",
+        "chain_of_custody_notes": "Received sealed from the documented archive custodian.",
+    })
+    saved = client.post("/api/provenance/assessments", json=assessment_payload)
+    assert saved.status_code == 200
+    assert saved.json()["classification"] == "verified_provenance"
+    assert saved.json()["source_evidence_id"] == first_id
+
+    reverse_comparison = client.get(f"/api/provenance/compare/{second_id}/{first_id}")
+    assert reverse_comparison.status_code == 200
+    assert len(reverse_comparison.json()["assessments"]) == 1
+    assert client.get("/api/files").json()[0]["sha256"] == files[0]["sha256"]
+    with main_module.SessionLocal() as db:
+        assert db.query(AuditLog).filter(
+            AuditLog.action == "original_copy_assessment_recorded"
+        ).count() == 1

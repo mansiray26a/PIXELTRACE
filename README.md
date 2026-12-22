@@ -1,0 +1,119 @@
+# PIXELTRACE
+**See Beyond the Pixels.**
+
+PIXELTRACE is a React and FastAPI digital-forensics application for locating byte-identical image files and potential visually similar images. It preserves investigator review: a similarity score is not proof of common origin, and evidence payloads are removed only through an explicit, confirmed permanent-deletion action.
+
+## Features
+- Multiple-image intake with extension, content, and file-size validation.
+- SHA-256 exact duplicate matching and configurable perceptual-hash comparisons.
+- Hamming distance, hash similarity score, pairwise candidate review, and conservative groups.
+- Image metadata, evidence library, comparison view, dashboard statistics, and audit history.
+- Separate active-workspace and lifetime statistics, with retained evidence and analysis history after deletion.
+- Downloadable PDF reports with hashes, analysis settings, findings, and limitations.
+- SQLite persistence and generated storage identifiers.
+
+## Project layout
+```text
+frontend/                 React + Vite user interface
+  public/
+  src/
+    assets/ components/ context/ hooks/ layouts/ pages/ services/ styles/ utils/
+backend/                  FastAPI application
+  app/
+    api/routes/ core/ database/ forensic/ models/ schemas/ services/ utils/
+  reports/                Reserved local report workspace
+  storage/                SQLite database and ignored uploads
+  tests/
+README.md
+.gitignore
+```
+
+## Prerequisites
+- Python 3.10 or newer
+- Node.js 18 or newer and npm
+
+## Windows setup
+Run commands from the project root in PowerShell.
+
+### Configure environment
+```powershell
+Copy-Item backend\.env.example backend\.env
+Copy-Item frontend\.env.example frontend\.env
+```
+The example files contain local defaults only. Keep real `.env` files, uploaded evidence, databases, and virtual environments out of Git.
+
+### Start the backend
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r backend\requirements.txt
+Set-Location backend
+python -m uvicorn app.main:app --reload
+```
+The API listens at `http://localhost:8000`; OpenAPI documentation is available at `http://localhost:8000/docs`.
+
+### Start the frontend
+Open another PowerShell terminal in the project root:
+```powershell
+Set-Location frontend
+npm install
+npm run dev
+```
+Open `http://localhost:5173`. Configure the frontend API address with `VITE_API_URL` in `frontend\.env`.
+
+## API endpoints
+- `GET /api/health`
+- `GET /api/dashboard`
+- `GET /api/dashboard/statistics?analysis_scope=latest|all&start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` — returns `current_workspace` and `overall`; scope/date filters affect current pair counts, not active file totals or lifetime totals
+- `POST /api/dashboard/activity/archive-selected` — body `{"audit_ids": [1, 2]}`; hides selected dashboard activity entries
+- `POST /api/dashboard/activity/archive-visible` — archives activity from the dashboard feed
+- `GET /api/history?search=<filename>`
+- `DELETE /api/history/selected` — body `{"entry_ids": [1, 2]}`; removes history visibility only
+- `DELETE /api/history` — clears history visibility only
+- `POST /api/files/upload` — multipart field `files`, supports multiple images
+- `GET /api/files?include_inactive=true` — include missing, inconsistent, and permanently deleted evidence records
+- `DELETE /api/files/permanent` — body `{"evidence_ids": [1, 2], "confirm_permanent_deletion": true}`; removes payloads only after explicit confirmation and retains database evidence/hash records
+- `GET /api/files/{file_id}`
+- `GET /api/files/{file_id}/image`
+- `POST /api/analysis/run` — optional JSON fields `hash_size`, `near_duplicate_threshold`, and selected `evidence_ids`
+- `GET /api/analysis` — analysis-session history
+- `GET /api/analysis/{analysis_id}`
+- `DELETE /api/analysis/{analysis_id}` — delete one session and its pairwise results only
+- `DELETE /api/analysis/selected` — body `{"analysis_ids": [1, 2]}`; delete selected sessions and results
+- `DELETE /api/analysis/previous` — delete sessions except the latest
+- `DELETE /api/analysis` — clear all analysis sessions and results
+- `GET /api/reports/{analysis_id}` — PDF response
+- `GET /api/provenance/compare/{evidence_a_id}/{evidence_b_id}` — side-by-side metadata/hash findings and recorded assessments
+- `POST /api/provenance/assessments` — save investigator classification, source record, custody notes, and supporting rationale
+
+## Tests and production build
+From the project root:
+```powershell
+Set-Location backend
+python -m pytest tests -v
+Set-Location ..\frontend
+npm run build
+```
+
+## Configuration
+Backend settings are read from `backend\.env`: `DATABASE_URL`, `UPLOAD_DIR`, `MAX_UPLOAD_SIZE_MB`, `PHASH_SIZE`, `NEAR_DUPLICATE_THRESHOLD`, and `CORS_ORIGINS`. Frontend uses `VITE_API_URL`. See the separate example files in each application folder.
+
+PIXELTRACE stores timestamps in UTC and returns API timestamps with an explicit UTC offset. The dashboard, evidence library, and PDF reports display them in the fixed `Asia/Kolkata` timezone (IST), independent of the computer's local timezone.
+
+History deletion is a soft deletion of history records. It preserves original evidence files, hashes, analysis results, and audit entries. Permanent payload deletion is a separate Evidence Library action; it preserves evidence metadata and hashes as tombstones and writes protected lifecycle and audit records. Missing or hash-mismatched payloads are flagged and excluded from current workspace counts rather than silently removed from the database.
+
+Dashboard activity controls only archive entries from the feed. Source `audit_logs` are retained, and each archive operation is recorded separately in `audit_administration_records`; no permanent audit-record deletion endpoint is provided. Since this build has no authentication or authorization, the actor is recorded as `local_operator` and the API must remain bound to localhost.
+
+Analysis history deletion removes session metadata and pairwise result rows only. Each deletion operation is added to `audit_logs`; original evidence files and SHA-256 records are retained. The app backfills the persisted image count for existing sessions during startup.
+
+Dashboard statistics separate current workspace values from lifetime totals. Current counts include only active evidence whose payload exists. Lifetime upload/deletion totals use retained lifecycle and audit records; analysis totals survive session deletion, and immutable snapshots preserve unique pair identities and processed evidence IDs across analysis deletion. Repeated analysis sessions do not inflate distinct lifetime pair or evidence counts. Legacy analysis sessions deleted before pair/evidence snapshots were introduced cannot have their missing pair identities or selected evidence IDs reconstructed; the dashboard flags incomplete retained history and reports only recoverable distinct records. Clearing visible audit activity does not affect forensic statistics.
+
+Original vs. Copy Analysis presents SHA-256, pHash distance, image attributes, available EXIF timestamps, and application upload time side by side. These indicators do not automatically identify an original. “Verified Provenance” is an investigator-entered finding requiring a documented source reference and chain-of-custody notes; PIXELTRACE does not independently verify those records. The uploaded copy does not provide the source filesystem modification timestamp.
+
+## Forensic limitations
+- SHA-256 identifies byte-identical contents; it cannot establish authorship or authenticity.
+- pHash similarity is a comparison score, not a probability that files share an origin. Thresholds require calibration for each evidence set.
+- Matching is pairwise. The conservative candidate groups require every pair in a group to match; a single link does not imply a whole group is identical.
+- Metadata can be incomplete or altered and is not proof of capture time or authenticity.
+- PIXELTRACE audit records are an application activity history, not a legally verified chain-of-custody system. Use validated forensic acquisition and evidence-handling procedures for real investigations.
+- This hackathon build has no user authentication or authorization. Keep it bound to localhost and do not expose it to untrusted networks or use it for confidential evidence.
