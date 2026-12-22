@@ -35,13 +35,13 @@ class LoginRequest(BaseModel):
 
 
 class RegistrationRequest(BaseModel):
-    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    username: str = Field(min_length=6, max_length=64)
     password: str = Field(min_length=12, max_length=128)
 
-    @field_validator("username")
+    @field_validator("username", mode="before")
     @classmethod
-    def normalize_username(cls, value: str) -> str:
-        return value.strip().lower()
+    def normalize_username(cls, value: object) -> object:
+        return value.strip().casefold() if isinstance(value, str) else value
 
     @field_validator("password")
     @classmethod
@@ -58,7 +58,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     actor = authenticate(payload.username, payload.password)
     if actor is None:
         account = db.scalar(
-            select(UserAccount).where(UserAccount.username == payload.username.strip().lower())
+            select(UserAccount).where(UserAccount.username == payload.username.strip().casefold())
         )
         if account and verify_password(payload.password, account.password_hash):
             login_rate_limiter.clear(client_key)
@@ -94,7 +94,7 @@ def register(payload: RegistrationRequest, request: Request, db: Session = Depen
     registration_rate_limiter.record_attempt(client_key)
 
     configured_usernames = {
-        username.lower()
+        username.casefold()
         for username in (settings.auth_admin_username, settings.auth_analyst_username)
         if username
     }

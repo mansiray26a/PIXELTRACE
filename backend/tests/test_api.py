@@ -136,18 +136,18 @@ def test_registration_validates_username_and_prevents_duplicates(client):
 
     invalid_username = client.post(
         "/api/auth/register",
-        json={"username": "bad name", "password": "a-strong-password-123"},
+        json={"username": "short", "password": "a-strong-password-123"},
     )
     assert invalid_username.status_code == 422
 
     first = client.post(
         "/api/auth/register",
-        json={"username": "case-name", "password": "a-strong-password-123"},
+        json={"username": "abc 12", "password": "a-strong-password-123"},
     )
     assert first.status_code == 201
     duplicate = client.post(
         "/api/auth/register",
-        json={"username": "Case-Name", "password": "another-strong-password"},
+        json={"username": "ABC 12", "password": "another-strong-password"},
     )
     assert duplicate.status_code == 409
 

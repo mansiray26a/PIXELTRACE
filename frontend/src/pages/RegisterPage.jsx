@@ -74,11 +74,11 @@ export default function RegisterPage() {
                 value={username}
                 onChange={event => setUsername(event.target.value)}
                 required
-                minLength={3}
+                minLength={6}
                 maxLength={64}
                 disabled={busy}
               />
-              <p className="registration-field-help" id="register-username-help">3–64 letters, numbers, periods, underscores, or hyphens.</p>
+              <p className="registration-field-help" id="register-username-help">Username must be at least 6 characters.</p>
               <label htmlFor="register-password">Password</label>
               <div className="login-password-field">
                 <input

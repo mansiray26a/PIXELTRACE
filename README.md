@@ -68,7 +68,7 @@ Open `http://localhost:5173`. Configure the frontend API address with `VITE_API_
 ## API endpoints
 - `GET /api/health`
 - `POST /api/auth/login` — body `{"username": "...", "password": "..."}`; returns a short-lived bearer token
-- `POST /api/auth/register` — creates a pending analyst account; usernames must be 3–64 letters, digits, periods, underscores, or hyphens, and passwords must contain at least 12 characters
+- `POST /api/auth/register` — creates a pending analyst account; usernames must be 6–64 characters and passwords must contain at least 12 characters
 - `GET /api/auth/registrations/pending` — administrator-only list of registration requests
 - `POST /api/auth/registrations/{account_id}/approve` — administrator-only activation as an analyst
 - `GET /api/dashboard`
