@@ -40,7 +40,11 @@ Run commands from the project root in PowerShell.
 Copy-Item backend\.env.example backend\.env
 Copy-Item frontend\.env.example frontend\.env
 ```
-The example files contain local defaults only. Keep real `.env` files, uploaded evidence, databases, and virtual environments out of Git.
+Before starting the API, set unique `AUTH_ADMIN_USERNAME` and `AUTH_ADMIN_PASSWORD` values in `backend\.env` (passwords must be at least 12 characters). Set `AUTH_SIGNING_KEY` to a random value of at least 32 characters, for example:
+```powershell
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+An optional analyst account can be configured with `AUTH_ANALYST_USERNAME` and `AUTH_ANALYST_PASSWORD`; analysts can review and run analyses but cannot delete evidence, histories, analyses, or archive dashboard activity. Keep real `.env` files, uploaded evidence, databases, and virtual environments out of Git.
 
 ### Start the backend
 ```powershell
@@ -63,6 +67,7 @@ Open `http://localhost:5173`. Configure the frontend API address with `VITE_API_
 
 ## API endpoints
 - `GET /api/health`
+- `POST /api/auth/login` — body `{"username": "...", "password": "..."}`; returns a short-lived bearer token
 - `GET /api/dashboard`
 - `GET /api/dashboard/statistics?analysis_scope=latest|all&start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` — returns `current_workspace` and `overall`; scope/date filters affect current pair counts, not active file totals or lifetime totals
 - `POST /api/dashboard/activity/archive-selected` — body `{"audit_ids": [1, 2]}`; hides selected dashboard activity entries
@@ -100,9 +105,11 @@ Backend settings are read from `backend\.env`: `DATABASE_URL`, `UPLOAD_DIR`, `MA
 
 PIXELTRACE stores timestamps in UTC and returns API timestamps with an explicit UTC offset. The dashboard, evidence library, and PDF reports display them in the fixed `Asia/Kolkata` timezone (IST), independent of the computer's local timezone.
 
+All API routes except `/api/health` and `/api/auth/login` require `Authorization: Bearer <token>`. Tokens expire after `AUTH_TOKEN_TTL_MINUTES` (5–1440; default 60); failed logins are limited to five attempts per client address in a 15-minute window. Configure an administrator account before starting the application. Only administrators can permanently delete evidence payloads, delete history or analysis sessions, or archive dashboard activity; analyst actions are read/review and analysis operations. Credentials and signing keys are read from `backend\.env` and must never be committed. Use HTTPS if the API is reachable beyond localhost.
+
 History deletion is a soft deletion of history records. It preserves original evidence files, hashes, analysis results, and audit entries. Permanent payload deletion is a separate Evidence Library action; it preserves evidence metadata and hashes as tombstones and writes protected lifecycle and audit records. Missing or hash-mismatched payloads are flagged and excluded from current workspace counts rather than silently removed from the database.
 
-Dashboard activity controls only archive entries from the feed. Source `audit_logs` are retained, and each archive operation is recorded separately in `audit_administration_records`; no permanent audit-record deletion endpoint is provided. Since this build has no authentication or authorization, the actor is recorded as `local_operator` and the API must remain bound to localhost.
+Dashboard activity controls only archive entries from the feed. Source `audit_logs` are retained, and each archive operation is recorded separately in `audit_administration_records`; no permanent audit-record deletion endpoint is provided. Administrative deletion and archival records include the authenticated administrator's configured username.
 
 Analysis history deletion removes session metadata and pairwise result rows only. Each deletion operation is added to `audit_logs`; original evidence files and SHA-256 records are retained. The app backfills the persisted image count for existing sessions during startup.
 
@@ -116,4 +123,4 @@ Duplicate Analysis presents side-by-side originality/provenance reviews for each
 - Matching is pairwise. The conservative candidate groups require every pair in a group to match; a single link does not imply a whole group is identical.
 - Metadata can be incomplete or altered and is not proof of capture time or authenticity.
 - PIXELTRACE audit records are an application activity history, not a legally verified chain-of-custody system. Use validated forensic acquisition and evidence-handling procedures for real investigations.
-- This hackathon build has no user authentication or authorization. Keep it bound to localhost and do not expose it to untrusted networks or use it for confidential evidence.
+- The configured accounts are local application credentials, not an external identity provider. Protect `.env` files, use HTTPS beyond localhost, and follow validated acquisition and retention procedures for real investigations.

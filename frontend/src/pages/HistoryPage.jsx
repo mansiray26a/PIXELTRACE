@@ -3,10 +3,13 @@ import { Clock3, Search, Trash2, UploadCloud, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import AppLayout from "../layouts/AppLayout";
 import PageTitle from "../components/PageTitle";
+import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { formatTimestamp } from "../utils/dateTime";
 
 export default function HistoryPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const [items, setItems] = useState([]);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [search, setSearch] = useState("");
@@ -110,7 +113,7 @@ export default function HistoryPage() {
           <Link className="button primary" to="/upload"><UploadCloud size={16} />Search New Images</Link>
         </div>
 
-        <div className="history-actions">
+        {isAdmin && <div className="history-actions">
           <div className="selection-actions">
             <button className="button ghost" disabled={!items.length || allVisibleSelected} onClick={() => setSelected(new Set(items.map(item => item.entry_id)))}>Select All</button>
             <button className="button ghost" disabled={!selected.size} onClick={() => setSelected(new Set())}>Deselect All</button>
@@ -124,15 +127,15 @@ export default function HistoryPage() {
               Clear History
             </button>
           </div>
-        </div>
+        </div>}
 
         {loading ? <div className="empty"><Clock3 size={18} /> Loading history...</div> : items.length ? (
           <div className="history-table-wrap">
             <table className="history-table">
               <thead>
                 <tr>
-                  <th><span className="sr-only">Select</span></th>
-                  <th>Image</th>
+                  {isAdmin && <th><span className="sr-only">Select</span></th>}
+                  <th>Evidence</th>
                   <th>Uploaded (IST)</th>
                   <th>SHA-256 status</th>
                   <th>Analysis status</th>
@@ -142,7 +145,7 @@ export default function HistoryPage() {
               <tbody>
                 {items.map(item => (
                   <tr key={item.entry_id}>
-                    <td>
+                    {isAdmin && <td>
                       <input
                         className="history-checkbox"
                         type="checkbox"
@@ -150,7 +153,7 @@ export default function HistoryPage() {
                         checked={selected.has(item.entry_id)}
                         onChange={() => toggleEntry(item.entry_id)}
                       />
-                    </td>
+                    </td>}
                     <td className="history-file">
                       <strong>{item.filename}</strong>
                       <small>SHA-256 · {item.sha256.slice(0, 20)}...</small>
@@ -195,7 +198,7 @@ export default function HistoryPage() {
 
       <p className="history-safety-note">Removing history only hides these records. It never deletes original evidence files, hashes, analysis results, or audit logs. Permanent evidence deletion is not available from this page.</p>
 
-      {dialogAction && (
+      {dialogAction && isAdmin && (
         <div className="dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !busy) setDialogAction(null); }}>
           <section className="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="history-dialog-title">
             <div className="dialog-icon"><Trash2 size={20} /></div>

@@ -45,3 +45,25 @@ def migrate_evidence_storage_state(engine: Engine) -> None:
             connection.execute(text(
                 "ALTER TABLE evidence_files ADD COLUMN encoding_json TEXT"
             ))
+
+
+def migrate_similarity_review_fields(engine: Engine) -> None:
+    inspector = inspect(engine)
+    if "similarity_results" not in inspector.get_table_names():
+        return
+    columns = {
+        column["name"]
+        for column in inspector.get_columns("similarity_results")
+    }
+    new_columns = {
+        "review_decision": "VARCHAR(30)",
+        "review_notes": "TEXT",
+        "reviewed_by": "VARCHAR(100)",
+        "reviewed_at": "DATETIME",
+    }
+    with engine.begin() as connection:
+        for name, column_type in new_columns.items():
+            if name not in columns:
+                connection.execute(text(
+                    f"ALTER TABLE similarity_results ADD COLUMN {name} {column_type}"
+                ))

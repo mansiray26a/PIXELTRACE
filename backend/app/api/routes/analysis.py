@@ -1,14 +1,19 @@
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.database.db import get_db
-from app.core.security import Actor, require_admin
+from app.core.security import Actor, require_admin, require_authenticated
 from app.forensic.clustering import cluster_pairwise_matches
 from app.forensic.perceptual_engine import generate_phash
+from app.forensic.sha256_engine import calculate_sha256
 from app.models.models import (
     AnalysisEvidenceHistory,
     AnalysisHistoryRecord,
@@ -16,6 +21,7 @@ from app.models.models import (
     AnalysisSession,
     AuditLog,
     EvidenceFile,
+    ImageHashRecord,
     SimilarityResult,
 )
 from app.services.comparison import compare_evidence_pairs
@@ -24,10 +30,24 @@ from app.schemas.schemas import AnalysisRequest
 from app.utils.timezone import as_utc
 
 router = APIRouter(prefix="/api/analysis", tags=["Analysis"])
+IMAGE_FORMATS = {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}
 
 
 class DeleteSelectedAnalysesRequest(BaseModel):
     analysis_ids: list[int] = Field(min_length=1)
+
+
+class ReviewResultRequest(BaseModel):
+    decision: Literal["confirmed_duplicate", "not_duplicate"]
+    notes: str = Field(min_length=5, max_length=4000)
+
+    @field_validator("notes")
+    @classmethod
+    def notes_must_contain_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) < 5:
+            raise ValueError("Review notes must contain at least five non-whitespace characters")
+        return normalized
 
 
 def _delete_analysis_sessions(
@@ -89,6 +109,7 @@ def list_analysis_sessions(db: Session = Depends(get_db)):
         {
             "id": session.id,
             "status": session.status,
+            "total_evidence_files": session.total_images,
             "total_images": session.total_images,
             "exact_duplicate_count": session.exact_duplicate_count,
             "near_duplicate_count": session.near_duplicate_count,
@@ -114,7 +135,7 @@ def run_analysis(payload: AnalysisRequest, db: Session = Depends(get_db)):
         raise HTTPException(400, "near_duplicate_threshold cannot exceed the pHash bit length")
 
     synchronize_evidence_storage(db)
-    evidence_query = db.query(EvidenceFile)
+    evidence_query = db.query(EvidenceFile).options(selectinload(EvidenceFile.hash_record))
     if payload.evidence_ids is not None:
         selected_ids = set(payload.evidence_ids)
         if len(selected_ids) != len(payload.evidence_ids):
@@ -135,18 +156,70 @@ def run_analysis(payload: AnalysisRequest, db: Session = Depends(get_db)):
             .all()
         )
 
+    integrity_failures = []
+    for item in evidence:
+        path = Path(item.stored_path)
+        try:
+            resolved_path = path.resolve()
+            resolved_path.relative_to(settings.upload_path.resolve())
+            actual_hash = calculate_sha256(resolved_path)
+        except (OSError, RuntimeError, ValueError):
+            actual_hash = None
+        if actual_hash != item.sha256:
+            item.storage_status = "inconsistent"
+            db.add(AuditLog(
+                action="evidence_storage_hash_mismatch",
+                details=(
+                    f"Evidence {item.id} failed path or SHA-256 verification before analysis; "
+                    "the retained evidence record was not modified"
+                ),
+            ))
+            integrity_failures.append(item.id)
+    if integrity_failures:
+        db.commit()
+        raise HTTPException(
+            409,
+            f"Selected evidence failed integrity verification: {integrity_failures}",
+        )
+
     phashes = {}
     try:
         for item in evidence:
-            phashes[item.id] = generate_phash(item.stored_path, payload.hash_size)
-    except (OSError, ValueError) as exc:
+            if item.format not in IMAGE_FORMATS:
+                continue
+            hash_record = item.hash_record
+            if (
+                hash_record
+                and hash_record.hash_size == payload.hash_size
+                and hash_record.phash
+            ):
+                phashes[item.id] = hash_record.phash
+                continue
+            phash = generate_phash(item.stored_path, payload.hash_size)
+            phashes[item.id] = phash
+            if hash_record:
+                hash_record.phash = phash
+                hash_record.hash_size = payload.hash_size
+            else:
+                db.add(ImageHashRecord(
+                    evidence_id=item.id,
+                    phash=phash,
+                    hash_size=payload.hash_size,
+                ))
+    except (
+        OSError,
+        ValueError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
         raise HTTPException(500, "Could not read stored evidence during analysis") from exc
 
     session = AnalysisSession(
         status="running",
         hash_size=payload.hash_size,
         near_duplicate_threshold=payload.near_duplicate_threshold,
-        algorithm=f"SHA-256 + pHash ({payload.hash_size}x{payload.hash_size})",
+        algorithm=f"SHA-256 + pHash ({payload.hash_size}x{payload.hash_size}; non-images exact-only)",
         total_images=len(evidence),
     )
     db.add(session)
@@ -263,13 +336,30 @@ def get_analysis(analysis_id: int, db: Session = Depends(get_db)):
     if not session:
         raise HTTPException(404, "Analysis session not found")
     rows = db.query(SimilarityResult).filter(SimilarityResult.analysis_id == analysis_id).all()
+    analyzed_evidence_ids = [
+        evidence_id
+        for (evidence_id,) in db.query(AnalysisEvidenceHistory.evidence_id)
+        .filter(AnalysisEvidenceHistory.analysis_id == analysis_id)
+        .all()
+    ]
+    if not analyzed_evidence_ids:
+        analyzed_evidence_ids = sorted({
+            evidence_id
+            for row in rows
+            for evidence_id in (row.evidence_a_id, row.evidence_b_id)
+        })
     clusters = cluster_pairwise_matches(
-        (item[0] for item in db.query(EvidenceFile.id).all()),
-        ((row.evidence_a_id, row.evidence_b_id) for row in rows),
+        analyzed_evidence_ids,
+        (
+            (row.evidence_a_id, row.evidence_b_id)
+            for row in rows
+            if row.review_decision != "not_duplicate"
+        ),
     )
     return {
         "id": session.id,
         "status": session.status,
+        "total_evidence_files": session.total_images,
         "total_images": session.total_images,
         "hash_size": session.hash_size,
         "near_duplicate_threshold": session.near_duplicate_threshold,
@@ -287,6 +377,57 @@ def get_analysis(analysis_id: int, db: Session = Depends(get_db)):
                 "classification": row.classification,
                 "hamming_distance": row.hamming_distance,
                 "similarity_percent": row.similarity_percent,
+                "reviewed": row.reviewed,
+                "review_decision": row.review_decision,
+                "review_notes": row.review_notes,
+                "reviewed_by": row.reviewed_by,
+                "reviewed_at": as_utc(row.reviewed_at),
             } for row in rows
         ],
+    }
+
+
+@router.patch("/{analysis_id}/results/{result_id}/review")
+def review_similarity_result(
+    analysis_id: int,
+    result_id: int,
+    payload: ReviewResultRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_authenticated),
+):
+    result = (
+        db.query(SimilarityResult)
+        .filter(
+            SimilarityResult.id == result_id,
+            SimilarityResult.analysis_id == analysis_id,
+        )
+        .first()
+    )
+    if not result:
+        raise HTTPException(404, "Analysis comparison result was not found")
+    result.reviewed = True
+    result.review_decision = payload.decision
+    result.review_notes = payload.notes.strip()
+    result.reviewed_by = actor.username
+    result.reviewed_at = datetime.now(timezone.utc)
+    db.add(AuditLog(
+        action="duplicate_review_completed",
+        details=(
+            f"Investigator {actor.username} recorded {payload.decision} for "
+            f"evidence pair {result.evidence_a_id}/{result.evidence_b_id} "
+            f"in analysis {analysis_id}: {result.review_notes}"
+        ),
+    ))
+    db.commit()
+    db.refresh(result)
+    return {
+        "id": result.id,
+        "analysis_id": result.analysis_id,
+        "evidence_a_id": result.evidence_a_id,
+        "evidence_b_id": result.evidence_b_id,
+        "reviewed": result.reviewed,
+        "review_decision": result.review_decision,
+        "review_notes": result.review_notes,
+        "reviewed_by": result.reviewed_by,
+        "reviewed_at": as_utc(result.reviewed_at),
     }

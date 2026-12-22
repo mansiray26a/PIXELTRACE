@@ -1,4 +1,5 @@
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -129,7 +130,7 @@ def _decode_access_token(token: str) -> Actor:
         return Actor(username=username, role=role)
     except HTTPException:
         raise
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (ValueError, KeyError, TypeError, binascii.Error, json.JSONDecodeError) as exc:
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired access token",
@@ -144,6 +145,12 @@ def get_current_actor(
         raise HTTPException(
             status_code=401,
             detail="Authentication is required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if len(credentials.credentials) > 4096:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired access token",
             headers={"WWW-Authenticate": "Bearer"},
         )
     return _decode_access_token(credentials.credentials)

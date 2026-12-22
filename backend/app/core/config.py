@@ -8,6 +8,8 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./storage/pixeltrace.db"
     upload_dir: str = "./storage/uploads"
     max_upload_size_mb: int = Field(default=25, ge=1)
+    max_upload_files: int = Field(default=50, ge=1, le=500)
+    max_upload_batch_size_mb: int = Field(default=100, ge=1)
     phash_size: int = Field(default=8, ge=2, le=32)
     near_duplicate_threshold: int = Field(default=10, ge=0)
     cors_origins: str = "http://localhost:5173"

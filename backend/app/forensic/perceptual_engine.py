@@ -1,4 +1,5 @@
 from pathlib import Path
+import warnings
 
 from PIL import Image, ImageOps
 import imagehash
@@ -7,12 +8,14 @@ import imagehash
 def generate_phash(file_path: str | Path, hash_size: int = 8) -> str:
     if hash_size < 2:
         raise ValueError("hash_size must be at least 2")
-    with Image.open(file_path) as image:
-        image.verify()
-    with Image.open(file_path) as image:
-        prepared = ImageOps.exif_transpose(image).convert("L")
-        phash = imagehash.phash(prepared, hash_size=hash_size)
-    return str(phash)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(file_path) as image:
+            image.verify()
+        with Image.open(file_path) as image:
+            prepared = ImageOps.exif_transpose(image).convert("L")
+            phash = imagehash.phash(prepared, hash_size=hash_size)
+        return str(phash)
 
 
 def hamming_distance(hash_a: str, hash_b: str) -> int:

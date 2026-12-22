@@ -1,7 +1,9 @@
 import { NavLink } from "react-router-dom";
 import {
-  Archive, Clock3, FileText, Fingerprint, Info, LayoutDashboard, ShieldCheck, UploadCloud,
+  Archive, Clock3, FileText, Fingerprint, Info, LayoutDashboard, LogOut, ShieldCheck, UploadCloud,
 } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
 
 const links = [
   { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -14,6 +16,9 @@ const links = [
 ];
 
 export default function AppLayout({ children }) {
+  const { user, logout } = useAuth();
+  const navigate = useNavigate();
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -28,6 +33,12 @@ export default function AppLayout({ children }) {
             </NavLink>
           ))}
         </nav>
+        <div className="sidebar-account">
+          <div><strong>{user?.username}</strong><small>{user?.role === "admin" ? "Administrator" : "Investigator"}</small></div>
+          <button className="icon-button" aria-label="Sign out" title="Sign out" onClick={() => { logout(); navigate("/login", { replace: true }); }}>
+            <LogOut size={17} />
+          </button>
+        </div>
         <div className="integrity"><ShieldCheck size={18} /><div><strong>Read-only analysis</strong><small>Evidence remains unchanged</small></div></div>
       </aside>
       <main className="main">{children}</main>

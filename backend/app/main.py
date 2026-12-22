@@ -16,6 +16,7 @@ from app.database.db import Base, SessionLocal, engine
 from app.database.migrations import (
     migrate_analysis_session_total_images,
     migrate_evidence_storage_state,
+    migrate_similarity_review_fields,
 )
 from app.models import models
 from app.services.evidence_lifecycle import (
@@ -32,6 +33,7 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     migrate_analysis_session_total_images(engine)
     migrate_evidence_storage_state(engine)
+    migrate_similarity_review_fields(engine)
     with SessionLocal() as db:
         synchronize_evidence_storage(db)
         backfill_evidence_lifecycle(db)

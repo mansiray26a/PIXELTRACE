@@ -4,8 +4,9 @@ import AppLayout from "../layouts/AppLayout";
 import PageTitle from "../components/PageTitle";
 import { api } from "../services/api";
 
-const ACCEPTED_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"]);
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
+const MAX_FILE_COUNT = 50;
+const MAX_BATCH_SIZE = 100 * 1024 * 1024;
 
 export default function UploadPage() {
   const [files, setFiles] = useState([]);
@@ -16,12 +17,10 @@ export default function UploadPage() {
 
   const addFiles = selected => {
     const valid = Array.from(selected);
-    const invalid = valid.filter(file => {
-      const extension = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
-      return !ACCEPTED_EXTENSIONS.has(extension) || file.size > MAX_FILE_SIZE;
-    });
-    if (invalid.length) {
-      setStatus("Some files were rejected. Choose supported image files no larger than 25 MB each.");
+    const invalid = valid.filter(file => file.size > MAX_FILE_SIZE);
+    const batchTooLarge = valid.reduce((total, file) => total + file.size, 0) > MAX_BATCH_SIZE;
+    if (invalid.length || valid.length > MAX_FILE_COUNT || batchTooLarge) {
+      setStatus("Selection rejected. Choose up to 50 evidence files, 25 MB each, and 100 MB total.");
     } else {
       setStatus("");
       setFiles(valid);
@@ -29,7 +28,7 @@ export default function UploadPage() {
   };
 
   const upload = async () => {
-    if (!files.length) return setStatus("Select at least one supported image.");
+    if (!files.length) return setStatus("Select at least one evidence file.");
     setBusy(true);
     setProgress(0);
     const form = new FormData();
@@ -57,13 +56,13 @@ export default function UploadPage() {
           onDragLeave={() => setDragging(false)}
           onDrop={event => { event.preventDefault(); setDragging(false); addFiles(event.dataTransfer.files); }}
         >
-          <UploadCloud size={38} /><h3>Drop evidence images here</h3>
-          <p>JPG, JPEG, PNG, WEBP, BMP, TIFF · 25 MB per file</p>
-          <input type="file" multiple accept=".jpg,.jpeg,.png,.webp,.bmp,.tiff,.tif" onChange={event => addFiles(event.target.files)} />
+          <UploadCloud size={38} /><h3>Drop evidence files here</h3>
+          <p>Images receive pHash analysis; other formats are SHA-256 exact-match only · 25 MB per file</p>
+          <input type="file" multiple onChange={event => addFiles(event.target.files)} />
           <span className="button ghost">Select files</span>
         </label>
         <aside className="panel"><h3>Ready to upload</h3>
-          {files.map((file, index) => <div className="file-row" key={`${file.name}-${index}`}><Fingerprint size={16} /><div><strong>{file.name}</strong><small>{(file.size / 1024 / 1024).toFixed(2)} MB · {file.type || "image"}</small></div></div>)}
+          {files.map((file, index) => <div className="file-row" key={`${file.name}-${index}`}><Fingerprint size={16} /><div><strong>{file.name}</strong><small>{(file.size / 1024 / 1024).toFixed(2)} MB · {file.type || "Content type detected by server"}</small></div></div>)}
           {!files.length && <div className="empty">No files selected.</div>}
           <button className="button primary full" disabled={busy} onClick={upload}>{busy ? `Uploading ${progress}%` : "Upload Evidence"}</button>
           {busy && <div className="progress-track" role="progressbar" aria-valuenow={progress} aria-valuemin="0" aria-valuemax="100"><span style={{ width: `${progress}%` }} /></div>}

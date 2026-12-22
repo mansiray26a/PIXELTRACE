@@ -84,6 +84,10 @@ class SimilarityResult(Base):
     hamming_distance: Mapped[int | None] = mapped_column(Integer, nullable=True)
     similarity_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
     reviewed: Mapped[bool] = mapped_column(Boolean, default=False)
+    review_decision: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    review_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class AuditLog(Base):

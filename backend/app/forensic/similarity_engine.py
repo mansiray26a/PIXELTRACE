@@ -24,7 +24,12 @@ def classify_pair(
     threshold: int,
 ) -> Comparison:
     if sha_a == sha_b:
-        return Comparison(evidence_a_id, evidence_b_id, "exact_duplicate", 0, 100.0)
+        distance = (
+            hamming_distance(phash_a, phash_b)
+            if phash_a and phash_b
+            else None
+        )
+        return Comparison(evidence_a_id, evidence_b_id, "exact_duplicate", distance, 100.0)
     if not phash_a or not phash_b:
         return Comparison(evidence_a_id, evidence_b_id, "no_match", None, None)
     distance = hamming_distance(phash_a, phash_b)

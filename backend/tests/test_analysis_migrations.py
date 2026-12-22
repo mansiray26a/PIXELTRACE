@@ -2,6 +2,7 @@ from sqlalchemy import create_engine, text
 
 from app.database.migrations import (
     migrate_analysis_session_total_images,
+    migrate_similarity_review_fields,
     migrate_evidence_storage_state,
 )
 
@@ -56,4 +57,22 @@ def test_migration_adds_evidence_lifecycle_columns_to_existing_database():
         )).one()
     assert {"storage_status", "deleted_at", "encoding_json"}.issubset(columns)
     assert tuple(state) == ("active", None)
+    engine.dispose()
+
+
+def test_migration_adds_investigator_review_fields_to_existing_results():
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE similarity_results (id INTEGER PRIMARY KEY, reviewed BOOLEAN NOT NULL DEFAULT 0)"
+        ))
+
+    migrate_similarity_review_fields(engine)
+
+    with engine.connect() as connection:
+        columns = {
+            row[1]
+            for row in connection.execute(text("PRAGMA table_info(similarity_results)")).all()
+        }
+    assert {"review_decision", "review_notes", "reviewed_by", "reviewed_at"}.issubset(columns)
     engine.dispose()

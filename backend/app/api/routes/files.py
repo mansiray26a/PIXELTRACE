@@ -26,6 +26,7 @@ from app.utils.timezone import as_utc
 
 router = APIRouter(prefix="/api/files", tags=["Evidence Files"])
 ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 FORMAT_MIME_TYPES = {
     "JPEG": "image/jpeg",
     "PNG": "image/png",
@@ -45,13 +46,55 @@ def _discard(paths: list[Path]) -> None:
         path.unlink(missing_ok=True)
 
 
+def _verified_payload_path(item: EvidenceFile, db: Session) -> Path:
+    path = Path(item.stored_path)
+    try:
+        resolved_path = path.resolve()
+        resolved_path.relative_to(settings.upload_path.resolve())
+    except (OSError, RuntimeError, ValueError) as exc:
+        item.storage_status = "inconsistent"
+        db.add(AuditLog(
+            action="evidence_storage_inconsistent",
+            details=f"Evidence {item.id} payload path failed upload-directory verification",
+        ))
+        db.commit()
+        raise HTTPException(409, "Evidence payload failed storage verification") from exc
+
+    try:
+        current_hash = calculate_sha256(resolved_path)
+    except OSError as exc:
+        item.storage_status = "inconsistent"
+        db.add(AuditLog(
+            action="evidence_storage_unreadable",
+            details=f"Evidence {item.id} payload could not be verified before access",
+        ))
+        db.commit()
+        raise HTTPException(409, "Evidence payload could not be verified") from exc
+    if current_hash != item.sha256:
+        item.storage_status = "inconsistent"
+        db.add(AuditLog(
+            action="evidence_storage_hash_mismatch",
+            details=f"Evidence {item.id} payload failed SHA-256 verification before access",
+        ))
+        db.commit()
+        raise HTTPException(409, "Evidence payload does not match its recorded SHA-256")
+    return resolved_path
+
+
 @router.post("/upload")
 async def upload_files(files: list[UploadFile] = File(...), db: Session = Depends(get_db)):
     settings.upload_path.mkdir(parents=True, exist_ok=True)
     if not files:
-        raise HTTPException(400, "Select at least one image")
+        raise HTTPException(400, "Select at least one evidence file")
+    if len(files) > settings.max_upload_files:
+        raise HTTPException(
+            413,
+            f"An upload batch cannot contain more than {settings.max_upload_files} files",
+        )
     saved_paths: list[Path] = []
     uploaded: list[EvidenceFile] = []
+    phash_by_sha256: dict[str, str] = {}
+    total_batch_size = 0
     try:
         for incoming in files:
             original_name, suffix = get_safe_upload_name(incoming)
@@ -63,20 +106,52 @@ async def upload_files(files: list[UploadFile] = File(...), db: Session = Depend
             with stored_path.open("wb") as destination:
                 while chunk := await incoming.read(1024 * 1024):
                     size += len(chunk)
+                    total_batch_size += len(chunk)
                     if size > settings.max_upload_size_mb * 1024 * 1024:
                         raise HTTPException(413, f"{original_name} exceeds the upload size limit")
+                    if total_batch_size > settings.max_upload_batch_size_mb * 1024 * 1024:
+                        raise HTTPException(413, "The combined upload batch exceeds the size limit")
                     destination.write(chunk)
 
-            metadata = extract_image_metadata(stored_path)
-            if metadata["format"] not in ALLOWED_FORMATS:
+            try:
+                metadata = extract_image_metadata(stored_path)
+            except UnidentifiedImageError as exc:
+                if suffix in IMAGE_SUFFIXES:
+                    raise HTTPException(400, f"Invalid or malformed image content: {original_name}") from exc
+                metadata = {
+                    "format": None,
+                    "width": None,
+                    "height": None,
+                    "exif_json": None,
+                    "encoding_json": None,
+                }
+            if metadata["format"] is not None and metadata["format"] not in ALLOWED_FORMATS:
                 raise HTTPException(400, f"Unsupported image content: {original_name}")
             sha256 = calculate_sha256(stored_path)
-            phash = generate_phash(stored_path, settings.phash_size)
+            phash = None
+            if metadata["format"] is not None:
+                phash = phash_by_sha256.get(sha256)
+                if phash is None:
+                    cached_hash = (
+                        db.query(ImageHashRecord)
+                        .join(EvidenceFile, EvidenceFile.id == ImageHashRecord.evidence_id)
+                        .filter(
+                            EvidenceFile.sha256 == sha256,
+                            EvidenceFile.storage_status == "active",
+                            ImageHashRecord.hash_size == settings.phash_size,
+                            ImageHashRecord.phash.isnot(None),
+                        )
+                        .first()
+                    )
+                    phash = cached_hash.phash if cached_hash else generate_phash(
+                        stored_path, settings.phash_size
+                    )
+                    phash_by_sha256[sha256] = phash
             evidence = EvidenceFile(
                 original_name=original_name,
                 stored_name=stored_name,
                 stored_path=str(stored_path),
-                mime_type=incoming.content_type or "application/octet-stream",
+                mime_type=FORMAT_MIME_TYPES.get(metadata["format"], "application/octet-stream"),
                 file_size=size,
                 sha256=sha256,
                 format=metadata["format"],
@@ -87,7 +162,12 @@ async def upload_files(files: list[UploadFile] = File(...), db: Session = Depend
             )
             db.add(evidence)
             db.flush()
-            db.add(ImageHashRecord(evidence_id=evidence.id, phash=phash, hash_size=settings.phash_size))
+            if phash is not None:
+                db.add(ImageHashRecord(
+                    evidence_id=evidence.id,
+                    phash=phash,
+                    hash_size=settings.phash_size,
+                ))
             db.add(HistoryEntry(evidence_id=evidence.id))
             record_upload(db, evidence)
             db.add(AuditLog(
@@ -100,7 +180,13 @@ async def upload_files(files: list[UploadFile] = File(...), db: Session = Depend
         db.rollback()
         _discard(saved_paths)
         raise
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        ValueError,
+    ) as exc:
         db.rollback()
         _discard(saved_paths)
         raise HTTPException(400, "Invalid or malformed image content") from exc
@@ -291,14 +377,31 @@ def get_file_image(file_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "Evidence file not found")
     if item.storage_status != "active":
         raise HTTPException(404, "Evidence image is not available in the active workspace")
-    file_path = Path(item.stored_path)
-    if not file_path.is_file():
-        raise HTTPException(404, "Stored evidence image is unavailable")
+    if item.format not in ALLOWED_FORMATS:
+        raise HTTPException(415, "This evidence file has no supported image preview")
+    file_path = _verified_payload_path(item, db)
     return FileResponse(
         file_path,
         media_type=FORMAT_MIME_TYPES.get(item.format, "application/octet-stream"),
         filename=item.original_name,
         content_disposition_type="inline",
+    )
+
+
+@router.get("/{file_id}/download")
+def download_file(file_id: int, db: Session = Depends(get_db)):
+    synchronize_evidence_storage(db)
+    item = db.get(EvidenceFile, file_id)
+    if not item:
+        raise HTTPException(404, "Evidence file not found")
+    if item.storage_status != "active":
+        raise HTTPException(404, "Evidence payload is not available in the active workspace")
+    file_path = _verified_payload_path(item, db)
+    return FileResponse(
+        file_path,
+        media_type="application/octet-stream",
+        filename=item.original_name,
+        content_disposition_type="attachment",
     )
 
 

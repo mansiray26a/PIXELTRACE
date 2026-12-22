@@ -36,6 +36,11 @@ def client(tmp_path, monkeypatch):
     )
     testing_sessions = sessionmaker(autoflush=False, autocommit=False, bind=engine)
     monkeypatch.setattr(settings, "upload_dir", str(tmp_path / "uploads"))
+    monkeypatch.setattr(settings, "auth_admin_username", "test-admin")
+    monkeypatch.setattr(settings, "auth_admin_password", "test-admin-password-123")
+    monkeypatch.setattr(settings, "auth_analyst_username", "test-analyst")
+    monkeypatch.setattr(settings, "auth_analyst_password", "test-analyst-password-123")
+    monkeypatch.setattr(settings, "auth_signing_key", "test-only-signing-key-with-at-least-32-characters")
     monkeypatch.setattr("app.main.engine", engine)
     monkeypatch.setattr("app.main.SessionLocal", testing_sessions)
     Base.metadata.create_all(bind=engine)
@@ -49,9 +54,63 @@ def client(tmp_path, monkeypatch):
 
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as test_client:
+        login = test_client.post(
+            "/api/auth/login",
+            json={"username": "test-admin", "password": "test-admin-password-123"},
+        )
+        assert login.status_code == 200
+        test_client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
         yield test_client
     app.dependency_overrides.clear()
     engine.dispose()
+
+
+def test_api_authentication_and_administrator_permissions(client):
+    assert client.get("/api/health").status_code == 200
+
+    authorization = client.headers.pop("Authorization")
+    assert client.get("/api/files").status_code == 401
+    assert client.get(
+        "/api/files",
+        headers={"Authorization": "Bearer a.a"},
+    ).status_code == 401
+    client.headers["Authorization"] = authorization
+
+    analyst_login = client.post(
+        "/api/auth/login",
+        json={"username": "test-analyst", "password": "test-analyst-password-123"},
+    )
+    assert analyst_login.status_code == 200
+    analyst_token = analyst_login.json()["access_token"]
+    client.headers["Authorization"] = f"Bearer {analyst_token}"
+    assert client.get("/api/files").status_code == 200
+    assert client.delete("/api/analysis").status_code == 403
+    assert client.post("/api/dashboard/activity/archive-visible").status_code == 403
+
+    uploaded = client.post(
+        "/api/files/upload",
+        files=[("files", ("evidence.png", image_bytes(), "image/png"))],
+    )
+    assert uploaded.status_code == 200
+    evidence_id = uploaded.json()["files"][0]["id"]
+    deletion = client.request(
+        "DELETE",
+        "/api/files/permanent",
+        json={"evidence_ids": [evidence_id], "confirm_permanent_deletion": True},
+    )
+    assert deletion.status_code == 403
+    assert client.get(f"/api/files/{evidence_id}/image").status_code == 200
+
+    client.headers["Authorization"] = authorization
+    deletion = client.request(
+        "DELETE",
+        "/api/files/permanent",
+        json={"evidence_ids": [evidence_id], "confirm_permanent_deletion": True},
+    )
+    assert deletion.status_code == 200
+    activity = client.get("/api/dashboard").json()["activity"]
+    deletion_event = next(item for item in activity if item["action"] == "evidence_permanently_deleted")
+    assert "test-admin" in deletion_event["details"]
 
 
 def image_bytes(metadata_text=None):
@@ -176,6 +235,99 @@ def test_upload_rejects_non_image_and_rolls_back_partial_files(client):
     )
     assert response.status_code == 400
     assert client.get("/api/files").json() == []
+
+
+def test_nonimage_evidence_uses_exact_hashing_only_and_downloads_as_attachment(client):
+    payload = b"%PDF-1.7\nPIXELTRACE opaque evidence payload\n"
+    response = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("record-one.pdf", payload, "text/plain")),
+            ("files", ("renamed-copy.pdf", payload, "application/pdf")),
+        ],
+    )
+    assert response.status_code == 200
+    records = client.get("/api/files").json()
+    assert len(records) == 2
+    assert all(record["format"] is None and record["phash"] is None for record in records)
+    assert all(record["mime_type"] == "application/octet-stream" for record in records)
+
+    analysis = client.post(
+        "/api/analysis/run",
+        json={"evidence_ids": [record["id"] for record in records]},
+    )
+    assert analysis.status_code == 200
+    assert analysis.json()["total_evidence_files"] == 2
+    assert analysis.json()["exact_duplicate_count"] == 1
+    assert analysis.json()["near_duplicate_count"] == 0
+    assert analysis.json()["results"][0]["hamming_distance"] is None
+    assert analysis.json()["results"][0]["similarity_percent"] == 100
+
+    evidence_id = records[0]["id"]
+    assert client.get(f"/api/files/{evidence_id}/image").status_code == 415
+    download = client.get(f"/api/files/{evidence_id}/download")
+    assert download.status_code == 200
+    assert download.content == payload
+    assert download.headers["content-disposition"].startswith("attachment;")
+
+
+def test_modified_stored_payload_is_flagged_before_analysis_and_not_served(client):
+    uploaded = client.post(
+        "/api/files/upload",
+        files=[("files", ("evidence.png", image_bytes(), "image/png"))],
+    )
+    assert uploaded.status_code == 200
+    evidence_id = uploaded.json()["files"][0]["id"]
+    record = client.get(f"/api/files/{evidence_id}").json()
+    original_sha256 = record["sha256"]
+    (settings.upload_path / record["stored_name"]).write_bytes(b"tampered payload")
+
+    analysis = client.post("/api/analysis/run", json={"evidence_ids": [evidence_id]})
+    assert analysis.status_code == 409
+    inactive = client.get("/api/files", params={"include_inactive": True}).json()
+    record_after = next(item for item in inactive if item["id"] == evidence_id)
+    assert record_after["storage_status"] == "inconsistent"
+    assert record_after["sha256"] == original_sha256
+    assert client.get(f"/api/files/{evidence_id}/image").status_code == 404
+
+
+def test_investigator_duplicate_review_is_persisted_and_audited(client):
+    payload = image_bytes()
+    uploaded = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("first.png", payload, "image/png")),
+            ("files", ("copy.png", payload, "image/png")),
+        ],
+    )
+    assert uploaded.status_code == 200
+    analysis = client.post("/api/analysis/run", json={})
+    result = analysis.json()["results"][0]
+
+    analyst = client.post(
+        "/api/auth/login",
+        json={"username": "test-analyst", "password": "test-analyst-password-123"},
+    ).json()
+    client.headers["Authorization"] = f"Bearer {analyst['access_token']}"
+    review = client.patch(
+        f"/api/analysis/{analysis.json()['id']}/results/{result['id']}/review",
+        json={"decision": "confirmed_duplicate", "notes": "Confirmed after side-by-side review."},
+    )
+    assert review.status_code == 200
+    assert review.json()["reviewed_by"] == "test-analyst"
+    assert review.json()["review_decision"] == "confirmed_duplicate"
+    refreshed = client.get(f"/api/analysis/{analysis.json()['id']}").json()
+    assert refreshed["results"][0]["review_notes"] == "Confirmed after side-by-side review."
+    assert any(
+        event["action"] == "duplicate_review_completed"
+        and "test-analyst" in event["details"]
+        for event in client.get("/api/dashboard").json()["activity"]
+    )
+    invalid_review = client.patch(
+        f"/api/analysis/{analysis.json()['id']}/results/{result['id']}/review",
+        json={"decision": "not_duplicate", "notes": "   "},
+    )
+    assert invalid_review.status_code == 422
 
 
 def test_dashboard_activity_archives_preserve_original_audit_records(client):

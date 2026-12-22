@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.database.db import get_db
 from app.core.security import Actor, require_admin
+from app.forensic.clustering import cluster_pairwise_matches
 from app.models.models import (
     AnalysisEvidenceHistory,
     AnalysisHistoryRecord,
@@ -88,6 +89,8 @@ def dashboard_statistics(
     analysis_ids = [session.id for session in selected_sessions]
     exact_pairs = set()
     near_pairs = set()
+    pending_review_pairs = set()
+    cluster_pairs = set()
     if analysis_ids:
         results = (
             db.query(SimilarityResult)
@@ -102,7 +105,27 @@ def dashboard_statistics(
                 exact_pairs.add(pair)
             elif result.classification == "potential_near_duplicate":
                 near_pairs.add(pair)
+            if result.review_decision != "not_duplicate":
+                cluster_pairs.add(pair)
+            if not result.reviewed:
+                pending_review_pairs.add(pair)
     near_pairs.difference_update(exact_pairs)
+    current_pair_clusters = cluster_pairwise_matches(
+        active_ids,
+        cluster_pairs,
+    )
+
+    confirmed_duplicate_pairs = {
+        tuple(sorted((result.evidence_a_id, result.evidence_b_id)))
+        for result in db.query(SimilarityResult)
+        .filter(SimilarityResult.review_decision == "confirmed_duplicate")
+        .all()
+        if result.evidence_a_id in active_ids and result.evidence_b_id in active_ids
+    }
+    confirmed_duplicate_groups = cluster_pairwise_matches(
+        active_ids,
+        confirmed_duplicate_pairs,
+    )
 
     uploaded_event_count = db.query(EvidenceLifecycleEvent).filter(
         EvidenceLifecycleEvent.event_type == "uploaded"
@@ -168,10 +191,14 @@ def dashboard_statistics(
         )
         current_analysis = {
             "analysis_id": latest_analysis.id,
+            "evidence_files_included": latest_analysis.total_images,
             "images_included": latest_analysis.total_images,
             "exact_duplicate_pairs": latest_analysis.exact_duplicate_count,
             "potential_near_duplicate_pairs": latest_analysis.near_duplicate_count,
             "unique_images_analysed": len({item.sha256 for item in analyzed_evidence if item.sha256}),
+            "unique_evidence_contents_analysed": len(
+                {item.sha256 for item in analyzed_evidence if item.sha256}
+            ),
             "unique_images_complete": bool(
                 analysis_history
                 and analysis_history.evidence_set_complete
@@ -183,10 +210,12 @@ def dashboard_statistics(
     else:
         current_analysis = {
             "analysis_id": None,
+            "evidence_files_included": 0,
             "images_included": 0,
             "exact_duplicate_pairs": 0,
             "potential_near_duplicate_pairs": 0,
             "unique_images_analysed": 0,
+            "unique_evidence_contents_analysed": 0,
             "unique_images_complete": True,
             "analysis_datetime": None,
             "status": "not_started",
@@ -199,9 +228,13 @@ def dashboard_statistics(
         "updated_at": as_utc(datetime.now(timezone.utc)),
         "current_workspace": {
             "current_uploaded_files": total_uploaded,
+            "current_unique_evidence_contents": unique_contents,
             "current_unique_image_contents": unique_contents,
             "current_exact_duplicate_pairs": len(exact_pairs),
             "current_potential_near_duplicate_pairs": len(near_pairs),
+            "pending_investigator_reviews": len(pending_review_pairs),
+            "current_evidence_clusters": len(current_pair_clusters),
+            "confirmed_duplicate_groups": len(confirmed_duplicate_groups),
             "analysis_runs_count": len(selected_sessions),
             "latest_analysis_id": latest_analysis_id,
         },

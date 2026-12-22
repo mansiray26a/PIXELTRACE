@@ -1,5 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { API_URL, api } from "../services/api";
+import { api } from "../services/api";
+import EvidenceDownloadButton from "./EvidenceDownloadButton";
+import EvidenceImage from "./EvidenceImage";
 import { formatTimestamp } from "../utils/dateTime";
 
 const CLASSIFICATIONS = [
@@ -198,9 +200,12 @@ function PairAssessmentPanel({ files, result = null, analysisHashSize = null }) 
           <div className="provenance-image-grid">
             {comparison.images.map(image => (
               <article className="provenance-image-card" key={image.id}>
-                {image.storage_status === "active"
-                  ? <EvidencePreview image={image} />
+                {image.storage_status === "active" && image.format
+                  ? <EvidenceImage evidence={image} className="provenance-preview" />
+                  : image.storage_status === "active"
+                    ? <div className="provenance-preview-unavailable">Opaque evidence file · exact-duplicate analysis only</div>
                   : <div className="provenance-preview-unavailable">Image payload unavailable · {image.storage_status}</div>}
+                {image.storage_status === "active" && <EvidenceDownloadButton evidence={image} />}
                 <h4>{image.original_name}</h4>
                 <dl>
                   <dt>SHA-256</dt><dd className="hash">{image.sha256 || "Unavailable"}</dd>
@@ -306,19 +311,6 @@ function PairAssessmentPanel({ files, result = null, analysisHashSize = null }) 
         </>}
     </article>
   );
-}
-
-function EvidencePreview({ image }) {
-  const [unavailable, setUnavailable] = useState(false);
-  useEffect(() => setUnavailable(false), [image.id]);
-  return unavailable
-    ? <div className="provenance-preview-unavailable">Preview unavailable</div>
-    : <img
-      className="provenance-preview"
-      src={`${API_URL}/api/files/${image.id}/image`}
-      alt={image.original_name}
-      onError={() => setUnavailable(true)}
-    />;
 }
 
 function ExifField({ name, value }) {

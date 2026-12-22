@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import AppLayout from "../layouts/AppLayout";
 import PageTitle from "../components/PageTitle";
-import { API_URL, api } from "../services/api";
+import EvidenceDownloadButton from "../components/EvidenceDownloadButton";
+import EvidenceImage from "../components/EvidenceImage";
+import { api } from "../services/api";
 
 export default function ComparisonPage() {
   const { a, b } = useParams();
@@ -17,18 +19,21 @@ export default function ComparisonPage() {
 
   return (
     <AppLayout>
-      <PageTitle eyebrow="FORENSIC REVIEW" title="Image Comparison" />
+      <PageTitle eyebrow="FORENSIC REVIEW" title="Evidence Comparison" />
       {error && <div className="status-message">{error}</div>}
       {files.length === 2 ? <section className="compare">
         {files.map(file => <article className="panel compare-card" key={file.id}>
-          <img src={`${API_URL}/api/files/${file.id}/image`} alt={file.original_name} />
+          {file.format
+            ? <EvidenceImage evidence={file} />
+            : <div className="provenance-preview-unavailable">Opaque evidence file · exact-duplicate analysis only</div>}
           <h3>{file.original_name}</h3>
+          <EvidenceDownloadButton evidence={file} />
           <dl>
-            <dt>Format</dt><dd>{file.format}</dd>
-            <dt>Dimensions</dt><dd>{file.width} × {file.height}</dd>
+            <dt>Format</dt><dd>{file.format || "Opaque file (exact-only)"}</dd>
+            <dt>Dimensions</dt><dd>{file.width && file.height ? `${file.width} × ${file.height}` : "Not applicable"}</dd>
             <dt>Size</dt><dd>{(file.file_size / 1024).toFixed(1)} KB</dd>
             <dt>SHA-256</dt><dd className="hash">{file.sha256}</dd>
-            <dt>pHash</dt><dd className="hash">{file.phash}</dd>
+            <dt>pHash</dt><dd className="hash">{file.phash || "Not available for this file"}</dd>
           </dl>
         </article>)}
       </section> : !error && <div className="panel empty">Loading evidence details...</div>}

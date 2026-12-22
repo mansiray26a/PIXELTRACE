@@ -3,10 +3,13 @@ import { Fingerprint, MoreHorizontal, Trash2, X } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import AppLayout from "../layouts/AppLayout";
 import PageTitle from "../components/PageTitle";
+import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { formatTimestamp } from "../utils/dateTime";
 
 export default function DashboardPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const [summary, setSummary] = useState(null);
   const [analysisSessions, setAnalysisSessions] = useState([]);
   const [selectedCurrentAnalysisId, setSelectedCurrentAnalysisId] = useState("");
@@ -260,7 +263,8 @@ export default function DashboardPage() {
   const currentAnalysis = statistics?.current_analysis;
   const overallStatistics = statistics?.overall;
   const chart = currentStatistics ? [
-    { name: "Uploaded images", value: currentStatistics.current_uploaded_files },
+    { name: "Uploaded evidence", value: currentStatistics.current_uploaded_files },
+    { name: "Unique contents", value: currentStatistics.current_unique_evidence_contents ?? currentStatistics.current_unique_image_contents },
     { name: "Exact duplicate pairs", value: currentStatistics.current_exact_duplicate_pairs },
     { name: "Potential near pairs", value: currentStatistics.current_potential_near_duplicate_pairs },
   ] : [];
@@ -294,9 +298,12 @@ export default function DashboardPage() {
         <div className="stat-grid">
           {[
             ["Currently Uploaded Files", currentStatistics?.current_uploaded_files, "Active evidence payloads verified in the upload workspace"],
-            ["Currently Unique Image Contents", currentStatistics?.current_unique_image_contents, "Distinct SHA-256 hashes for active evidence"],
+            ["Currently Unique Evidence Contents", currentStatistics?.current_unique_evidence_contents ?? currentStatistics?.current_unique_image_contents, "Distinct SHA-256 hashes for active evidence"],
             ["Current Exact Duplicate Pairs", currentStatistics?.current_exact_duplicate_pairs, "Distinct exact pairs in the selected current analysis scope"],
             ["Current Potential Near-Duplicate Pairs", currentStatistics?.current_potential_near_duplicate_pairs, "Distinct near pairs in the selected current analysis scope"],
+            ["Pending Investigator Reviews", currentStatistics?.pending_investigator_reviews, "Unreviewed detected pairs in the selected current analysis scope"],
+            ["Current Evidence Clusters", currentStatistics?.current_evidence_clusters, "Conservative groups; every pair in a group must match"],
+            ["Confirmed Duplicate Groups", currentStatistics?.confirmed_duplicate_groups, "Groups formed only from investigator-confirmed pair decisions"],
           ].map(([label, value, description]) => (
             <div className="stat" key={label}><span>{label}</span><strong>{statisticsLoading ? "…" : value ?? "—"}</strong><small>{description}</small></div>
           ))}
@@ -335,14 +342,14 @@ export default function DashboardPage() {
         <div className="stat-grid">
           {[
             [currentAnalysis?.analysis_id === analysisSessions[0]?.id
-              ? "Images Included in Latest Analysis"
-              : "Images Included in Selected Analysis", currentAnalysis?.images_included],
+              ? "Evidence Files in Latest Analysis"
+              : "Evidence Files in Selected Analysis", currentAnalysis?.evidence_files_included ?? currentAnalysis?.images_included],
             ["Exact Duplicate Pairs", currentAnalysis?.exact_duplicate_pairs],
             ["Potential Near-Duplicate Pairs", currentAnalysis?.potential_near_duplicate_pairs],
-            ["Unique Images Analysed", currentAnalysis?.unique_images_analysed],
+            ["Unique Evidence Contents Analysed", currentAnalysis?.unique_evidence_contents_analysed ?? currentAnalysis?.unique_images_analysed],
           ].map(([label, value]) => (
             <div className="stat" key={label}><span>{label}</span><strong>{statisticsLoading ? "…" : value ?? "—"}</strong>
-              {label === "Unique Images Analysed" && currentAnalysis && !currentAnalysis.unique_images_complete && <small>Some legacy analysis evidence identifiers are unavailable.</small>}
+              {label === "Unique Evidence Contents Analysed" && currentAnalysis && !currentAnalysis.unique_images_complete && <small>Some legacy analysis evidence identifiers are unavailable.</small>}
             </div>
           ))}
         </div>
@@ -360,7 +367,7 @@ export default function DashboardPage() {
         <div className="dashboard-filter-actions">
           <button className="button ghost compact" onClick={() => refreshStatistics()} disabled={statisticsLoading}>{statisticsLoading ? "Refreshing..." : "Refresh Statistics"}</button>
           <button className="button ghost compact" onClick={resetDashboardView}>Reset Dashboard View</button>
-          <button className="button ghost compact" onClick={openAnalysisManager}><Fingerprint size={14} />Manage Analysis</button>
+          {isAdmin && <button className="button ghost compact" onClick={openAnalysisManager}><Fingerprint size={14} />Manage Analysis</button>}
         </div>
       </section>
       {statisticsError && <div className="status-message" role="alert">{statisticsError}</div>}
@@ -370,7 +377,7 @@ export default function DashboardPage() {
           : `Current pair scope: all analyses · ${currentStatistics?.analysis_runs_count || 0} session(s); repeated evidence pairs are counted once`}
           {(startDate || endDate) && " · date range applies to analysis pairs only; file totals remain workspace-wide"}
         </span>
-        {analysisScope === "latest" && currentStatistics?.latest_analysis_id && <div className="dashboard-analysis-menu-wrap">
+        {isAdmin && analysisScope === "latest" && currentStatistics?.latest_analysis_id && <div className="dashboard-analysis-menu-wrap">
           <button className="icon-button dashboard-analysis-menu-trigger" aria-label="Latest analysis actions" aria-expanded={analysisMenuOpen} onClick={() => setAnalysisMenuOpen(value => !value)}><MoreHorizontal size={19} /></button>
           {analysisMenuOpen && <div className="dashboard-analysis-menu">
             <button onClick={() => { setAnalysisDeleteDialog({ type: "single", analysisId: currentStatistics.latest_analysis_id }); setAnalysisMenuOpen(false); }}>Delete This Analysis</button>
@@ -422,22 +429,22 @@ export default function DashboardPage() {
                 <Bar dataKey="value" fill="var(--accent-crimson)" radius={[3, 3, 0, 0]} />
               </BarChart></ResponsiveContainer>
             </div> : statisticsError ? <div className="empty">Statistics unavailable. Use Refresh Statistics to retry.</div>
-              : <div className="empty">No uploaded images or analysis pairs match this view.</div>}
+              : <div className="empty">No uploaded evidence or analysis pairs match this view.</div>}
         </article>
         {summary ? <article className="panel activity-panel">
           <header className="activity-panel-header">
             <div><h3>Recent Audit Activity</h3><small>{activity.length} visible item(s)</small></div>
             <div className="activity-panel-actions">
-              <button className="button danger-outline compact" disabled={!activity.length || activityBusy} onClick={() => setActivityDialog("clear")}>
+              {isAdmin && <button className="button danger-outline compact" disabled={!activity.length || activityBusy} onClick={() => setActivityDialog("clear")}>
                 <Trash2 size={14} />Clear Visible Activity
-              </button>
+              </button>}
             </div>
           </header>
           {activityNotice && <div className={`history-notice ${activityNotice.type}`} role={activityNotice.type === "error" ? "alert" : "status"}>
             <span>{activityNotice.message}</span>
             <button className="icon-button" aria-label="Dismiss activity notification" onClick={() => setActivityNotice(null)}><X size={15} /></button>
           </div>}
-          <div className="activity-selection-bar">
+          {isAdmin && <div className="activity-selection-bar">
             <div className="selection-actions">
               <button className="button ghost compact" disabled={!activity.length || allActivitySelected} onClick={() => setSelectedActivity(new Set(activity.map(item => item.id)))}>Select All</button>
               <button className="button ghost compact" disabled={!selectedActivity.size || activityBusy} onClick={() => setSelectedActivity(new Set())}>Deselect All</button>
@@ -446,16 +453,16 @@ export default function DashboardPage() {
             <button className="button danger-outline compact" disabled={!selectedActivity.size || activityBusy} onClick={() => setActivityDialog("selected")}>
               <Trash2 size={14} />Delete Selected
             </button>
-          </div>
+          </div>}
           {activity.length ? activity.map(item => (
             <div className="activity" key={item.id}>
-              <input
+              {isAdmin && <input
                 className="activity-checkbox"
                 type="checkbox"
                 aria-label={`Select activity ${item.action.replaceAll("_", " ")}`}
                 checked={selectedActivity.has(item.id)}
                 onChange={() => toggleActivity(item.id)}
-              />
+              />}
               <span className="status-dot" />
               <div className="activity-copy">
                 <strong>{item.action.replaceAll("_", " ")}</strong>
@@ -465,7 +472,7 @@ export default function DashboardPage() {
           )) : <div className="empty">No activity in the dashboard feed. Original audit records remain preserved.</div>}
         </article> : <article className="panel"><h3>Recent Audit Activity</h3><div className="empty">{error || "Loading recent activity..."}</div></article>}
       </section>
-      {activityDialog && (
+      {activityDialog && isAdmin && (
         <div className="dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !activityBusy) setActivityDialog(null); }}>
           <section className="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="activity-dialog-title">
             <div className="dialog-icon"><Trash2 size={20} /></div>
@@ -478,7 +485,7 @@ export default function DashboardPage() {
           </section>
         </div>
       )}
-      {manageAnalysisOpen && (
+      {manageAnalysisOpen && isAdmin && (
         <div className="dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !analysisDeleteBusy) setManageAnalysisOpen(false); }}>
           <section className="confirmation-dialog analysis-management-dialog" role="dialog" aria-modal="true" aria-labelledby="manage-analysis-title">
             <header className="analysis-management-header">
@@ -513,7 +520,7 @@ export default function DashboardPage() {
                     />
                     <span className="analysis-management-info">
                       <strong>Analysis #{session.id}{analysisSessions[0]?.id === session.id ? " · Latest" : ""}</strong>
-                      <small>{formatTimestamp(session.completed_at || session.created_at)} · {session.total_images} image(s)</small>
+                      <small>{formatTimestamp(session.completed_at || session.created_at)} · {session.total_evidence_files ?? session.total_images} evidence file(s)</small>
                       <small>{session.exact_duplicate_count} exact pair(s) · {session.near_duplicate_count} near pair(s) · {session.average_similarity_percent === null ? "—" : `${session.average_similarity_percent}%`} avg similarity</small>
                     </span>
                     <span className={`badge analysis-${session.status}`}>{session.status.replaceAll("_", " ")}</span>
@@ -524,7 +531,7 @@ export default function DashboardPage() {
           </section>
         </div>
       )}
-      {analysisDeleteDialog && (
+      {analysisDeleteDialog && isAdmin && (
         <div className="dialog-backdrop analysis-delete-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !analysisDeleteBusy) setAnalysisDeleteDialog(null); }}>
           <section className="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="dashboard-analysis-delete-title">
             <div className="dialog-icon"><Trash2 size={20} /></div>

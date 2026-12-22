@@ -2,12 +2,16 @@ import { useEffect, useState } from "react";
 import { ArrowLeftRight, ChevronDown, Fingerprint, Trash2, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import AppLayout from "../layouts/AppLayout";
+import DuplicateReviewControls from "../components/DuplicateReviewControls";
 import OriginalCopyAnalysis from "../components/OriginalCopyAnalysis";
 import PageTitle from "../components/PageTitle";
+import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { formatTimestamp } from "../utils/dateTime";
 
 export default function AnalysisPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const [analysis, setAnalysis] = useState(null);
   const [sessions, setSessions] = useState([]);
   const [files, setFiles] = useState([]);
@@ -54,7 +58,7 @@ export default function AnalysisPage() {
 
   const run = async () => {
     if (!selectedEvidenceIds.size) {
-      setNotice({ type: "error", message: "Select at least one uploaded image for analysis." });
+      setNotice({ type: "error", message: "Select at least one available evidence file for analysis." });
       return;
     }
     setRunning(true);
@@ -68,7 +72,7 @@ export default function AnalysisPage() {
       });
       await refreshAnalyses();
       setShowHistory(false);
-      setNotice({ type: "success", message: `Analysis #${data.id} completed for ${data.total_images} image(s).` });
+      setNotice({ type: "success", message: `Analysis #${data.id} completed for ${data.total_evidence_files ?? data.total_images} evidence file(s).` });
     } catch (requestError) {
       setNotice({
         type: "error",
@@ -149,6 +153,12 @@ export default function AnalysisPage() {
     ? (similarities.reduce((sum, value) => sum + value, 0) / similarities.length).toFixed(2)
     : null;
   const fileById = id => files.find(file => file.id === id);
+  const handleReviewSaved = review => {
+    setAnalysis(current => current ? {
+      ...current,
+      results: current.results.map(result => result.id === review.id ? { ...result, ...review } : result),
+    } : current);
+  };
 
   const dialogCopy = dialogAction?.type === "all"
     ? {
@@ -179,7 +189,7 @@ export default function AnalysisPage() {
       {loading ? <div className="panel empty">Loading evidence and analysis history...</div> : <>
         <section className="panel analysis-input-panel">
           <div className="analysis-section-heading">
-            <div><h3>Evidence for new analysis</h3><p>Select uploaded images to compare. Original evidence is never modified.</p></div>
+            <div><h3>Evidence for new analysis</h3><p>Select uploaded evidence files. Images receive pHash comparison; other file types are checked for exact SHA-256 matches only.</p></div>
             <span className="muted">{selectedEvidenceIds.size} of {files.length} selected</span>
           </div>
           <div className="selection-actions analysis-selection-actions">
@@ -195,19 +205,19 @@ export default function AnalysisPage() {
                   checked={selectedEvidenceIds.has(file.id)}
                   onChange={() => toggleEvidence(file.id)}
                 />
-                <span><strong>{file.original_name}</strong><small>Evidence #{file.id} · uploaded {formatTimestamp(file.created_at)}</small></span>
+                <span><strong>{file.original_name}</strong><small>Evidence #{file.id} · {file.format ? "image pHash enabled" : "exact-only"} · uploaded {formatTimestamp(file.created_at)}</small></span>
               </label>
             ))}
-          </div> : <div className="empty">Upload images to select evidence for analysis.</div>}
+          </div> : <div className="empty">Upload evidence files to select them for analysis.</div>}
         </section>
 
-        {!analysis ? <div className="panel empty-state"><Fingerprint size={42} /><h3>No analysis session available</h3><p>Choose evidence above and run a new analysis to compare image pairs.</p></div> : <>
+        {!analysis ? <div className="panel empty-state"><Fingerprint size={42} /><h3>No analysis session available</h3><p>Choose evidence above and run a new analysis to compare exact and perceptual matches.</p></div> : <>
           <section className="analysis-session-heading panel">
             <div><span className="eyebrow">LATEST ANALYSIS</span><h2>Analysis #{analysis.id}</h2><p>{formatTimestamp(analysis.completed_at || analysis.created_at)}</p></div>
             <span className={`badge analysis-${analysis.status}`}>{analysis.status.replaceAll("_", " ")}</span>
           </section>
           <section className="stat-grid">
-            <div className="stat"><span>Total images analysed</span><strong>{analysis.total_images}</strong></div>
+            <div className="stat"><span>Evidence files analysed</span><strong>{analysis.total_evidence_files ?? analysis.total_images}</strong></div>
             <div className="stat"><span>Exact duplicate pairs</span><strong>{analysis.exact_duplicate_count}</strong></div>
             <div className="stat"><span>Potential near pairs</span><strong>{analysis.near_duplicate_count}</strong></div>
             <div className="stat"><span>Average similarity</span><strong>{averageSimilarity === null ? "—" : `${averageSimilarity}%`}</strong><small>Across detected pairs</small></div>
@@ -215,7 +225,7 @@ export default function AnalysisPage() {
           <section className="panel analysis-results-panel">
             <div className="analysis-section-heading">
               <div><h3>Analysis #{analysis.id} results</h3><p>Threshold ≤ {analysis.near_duplicate_threshold} Hamming distance · {analysis.algorithm}</p></div>
-              <button className="button danger-outline compact" onClick={() => setDialogAction({ type: "single", analysisId: analysis.id })}>Clear This Analysis</button>
+              {isAdmin && <button className="button danger-outline compact" onClick={() => setDialogAction({ type: "single", analysisId: analysis.id })}>Clear This Analysis</button>}
             </div>
             {!analysis.results.length ? <div className="empty">No exact or potential near-duplicate pairs detected.</div> :
               <div className="result-list">{analysis.results.map(result => {
@@ -229,9 +239,44 @@ export default function AnalysisPage() {
                     <div><strong>{evidenceB?.original_name || `Evidence #${result.evidence_b_id}`}</strong><small>{evidenceB?.sha256 ? `${evidenceB.sha256.slice(0, 16)}...` : "SHA-256 unavailable"}</small></div>
                     <div className="score"><strong>{result.similarity_percent ?? "—"}%</strong><small>{result.hamming_distance ?? "—"} distance</small></div>
                     <Link className="button ghost" to={`/comparison/${result.evidence_a_id}/${result.evidence_b_id}`}>Compare</Link>
+                    <DuplicateReviewControls analysisId={analysis.id} result={result} onReviewed={handleReviewSaved} />
                   </div>
                 );
               })}</div>}
+          </section>
+          <section className="panel analysis-clusters-panel">
+            <div className="analysis-section-heading">
+              <div><h3>Evidence Clusters</h3><p>Only recorded pairwise matches are grouped. Dismissed comparisons are excluded; resemblance is not inferred transitively.</p></div>
+              <span className="muted">{analysis.clusters?.length || 0} cluster(s)</span>
+            </div>
+            {analysis.clusters?.length ? <div className="evidence-cluster-list">
+              {analysis.clusters.map((cluster, index) => {
+                const members = cluster.map(fileById).filter(Boolean);
+                const clusterResults = analysis.results.filter(result =>
+                  cluster.includes(result.evidence_a_id)
+                  && cluster.includes(result.evidence_b_id)
+                  && result.review_decision !== "not_duplicate"
+                );
+                return (
+                  <article className="evidence-cluster" key={`${analysis.id}-${index}`}>
+                    <h4>Cluster {index + 1} · {members.length} evidence file(s)</h4>
+                    <div className="evidence-cluster-members">{members.map(file => (
+                      <div key={file.id}>
+                        <strong>Evidence #{file.id} · {file.original_name}</strong>
+                        <small>{file.format || "Opaque, exact-only"} · {(file.file_size / 1024).toFixed(1)} KB · SHA-256 {file.sha256.slice(0, 16)}…</small>
+                      </div>
+                    ))}</div>
+                    <div className="evidence-cluster-pairs">{clusterResults.map(result => (
+                      <div key={result.id}>
+                        <span className={`badge ${result.classification}`}>{result.classification.replaceAll("_", " ")}</span>
+                        <span>{result.similarity_percent ?? "—"}% similarity · {result.hamming_distance ?? "—"} Hamming distance</span>
+                        <Link className="button ghost compact" to={`/comparison/${result.evidence_a_id}/${result.evidence_b_id}`}>Open comparison</Link>
+                      </div>
+                    ))}</div>
+                  </article>
+                );
+              })}
+            </div> : <div className="empty">No pairwise clusters remain in this session.</div>}
           </section>
         </>}
 
@@ -245,7 +290,7 @@ export default function AnalysisPage() {
             </button>
           </div>
           {showHistory && <>
-            <div className="analysis-history-actions">
+            {isAdmin && <div className="analysis-history-actions">
               <div className="selection-actions">
                 <button className="button ghost compact" disabled={!previousSessions.length || allPreviousSelected} onClick={() => setSelectedAnalysisIds(new Set(previousSessions.map(session => session.id)))}>Select All</button>
                 <button className="button ghost compact" disabled={!selectedAnalysisIds.size || deleting} onClick={() => setSelectedAnalysisIds(new Set())}>Deselect All</button>
@@ -256,20 +301,20 @@ export default function AnalysisPage() {
                 <button className="button danger-outline compact" disabled={!previousSessions.length || deleting} onClick={() => setDialogAction({ type: "previous" })}><Trash2 size={14} />Delete All Previous Results</button>
                 <button className="button danger-outline compact" disabled={!sessions.length || deleting} onClick={() => setDialogAction({ type: "all" })}><Trash2 size={14} />Clear Previous Analysis</button>
               </div>
-            </div>
+            </div>}
             {previousSessions.length ? <div className="analysis-session-list">
               {previousSessions.map(session => (
-                <div className="analysis-session-row" key={session.id}>
-                  <input
+                <div className={`analysis-session-row${isAdmin ? "" : " analysis-session-row-readonly"}`} key={session.id}>
+                  {isAdmin && <input
                     className="history-checkbox"
                     type="checkbox"
                     aria-label={`Select analysis session ${session.id}`}
                     checked={selectedAnalysisIds.has(session.id)}
                     onChange={() => toggleAnalysis(session.id)}
-                  />
+                  />}
                   <div className="analysis-session-info">
                     <strong>Analysis #{session.id}</strong>
-                    <small>{formatTimestamp(session.completed_at || session.created_at)} · {session.total_images} image(s)</small>
+                    <small>{formatTimestamp(session.completed_at || session.created_at)} · {session.total_evidence_files ?? session.total_images} evidence file(s)</small>
                   </div>
                   <span className={`badge analysis-${session.status}`}>{session.status.replaceAll("_", " ")}</span>
                   <div className="analysis-session-metrics">
@@ -277,7 +322,7 @@ export default function AnalysisPage() {
                     <span>{session.near_duplicate_count} near</span>
                     <span>{session.average_similarity_percent === null ? "—" : `${session.average_similarity_percent}%`} avg similarity</span>
                   </div>
-                  <button className="icon-button analysis-delete-one" aria-label={`Delete analysis session ${session.id}`} disabled={deleting} onClick={() => setDialogAction({ type: "single", analysisId: session.id })}><Trash2 size={16} /></button>
+                  {isAdmin && <button className="icon-button analysis-delete-one" aria-label={`Delete analysis session ${session.id}`} disabled={deleting} onClick={() => setDialogAction({ type: "single", analysisId: session.id })}><Trash2 size={16} /></button>}
                 </div>
               ))}
             </div> : <div className="empty">No previous analysis sessions.</div>}
@@ -285,7 +330,7 @@ export default function AnalysisPage() {
         </section>
       </>}
 
-      {dialogAction && (
+      {dialogAction && isAdmin && (
         <div className="dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !deleting) setDialogAction(null); }}>
           <section className="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="analysis-dialog-title">
             <div className="dialog-icon"><Trash2 size={20} /></div>

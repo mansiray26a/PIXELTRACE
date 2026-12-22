@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { Trash2 } from "lucide-react";
 import AppLayout from "../layouts/AppLayout";
+import EvidenceDownloadButton from "../components/EvidenceDownloadButton";
 import PageTitle from "../components/PageTitle";
+import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { formatTimestamp } from "../utils/dateTime";
 
 export default function EvidenceLibraryPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const [files, setFiles] = useState([]);
   const [query, setQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState(new Set());
@@ -111,36 +115,37 @@ export default function EvidenceLibraryPage() {
           <input type="checkbox" checked={showInactive} onChange={changeInactiveVisibility} disabled={loading} />
           Show inactive records
         </label>
-        <div className="selection-actions">
+        {isAdmin && <div className="selection-actions">
           <button className="button ghost compact" disabled={!activeFiltered.length || allVisibleSelected} onClick={() => setSelectedIds(new Set(activeFiltered.map(file => file.id)))}>Select All</button>
           <button className="button ghost compact" disabled={!selectedIds.size || busy} onClick={() => setSelectedIds(new Set())}>Deselect All</button>
           <button className="button danger-outline compact" disabled={!selectedIds.size || busy} onClick={() => setDeleteDialogOpen(true)}>
             <Trash2 size={14} />Permanently Delete Selected
           </button>
-        </div>
+        </div>}
       </div>
       <section className="panel evidence-library-panel">
         <div className="table-scroll"><table><thead><tr>
-          <th>Select</th><th>Evidence</th><th>Status</th><th>Format</th><th>Dimensions</th><th>Size</th><th>SHA-256</th><th>Uploaded (IST)</th>
+          {isAdmin && <th>Select</th>}<th>Evidence</th><th>Status</th><th>Format</th><th>Dimensions</th><th>Size</th><th>SHA-256</th><th>Uploaded (IST)</th><th>Payload</th>
         </tr></thead>
           <tbody>{filtered.map(file => <tr key={file.id}>
-            <td>{file.storage_status === "active" ? <input
+            {isAdmin && <td>{file.storage_status === "active" ? <input
               className="history-checkbox"
               type="checkbox"
               aria-label={`Select evidence ${file.original_name}`}
               checked={selectedIds.has(file.id)}
               onChange={() => toggleSelection(file.id)}
-            /> : "—"}</td>
+            /> : "—"}</td>}
             <td>{file.original_name}</td>
             <td><span className={`badge evidence-${file.storage_status}`}>{file.storage_status.replaceAll("_", " ")}</span></td>
-            <td>{file.format}</td><td>{file.width} × {file.height}</td>
+            <td>{file.format || "Opaque (exact-only)"}</td><td>{file.width && file.height ? `${file.width} × ${file.height}` : "—"}</td>
             <td>{(file.file_size / 1024).toFixed(1)} KB</td><td className="hash">{file.sha256.slice(0, 20)}...</td>
             <td>{formatTimestamp(file.created_at)}</td>
+            <td><EvidenceDownloadButton evidence={file} /></td>
           </tr>)}</tbody>
         </table></div>
         {!filtered.length && <div className="empty">{loading ? "Loading evidence records…" : "No matching evidence found."}</div>}
       </section>
-      {deleteDialogOpen && <div className="dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !busy) setDeleteDialogOpen(false); }}>
+      {deleteDialogOpen && isAdmin && <div className="dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !busy) setDeleteDialogOpen(false); }}>
         <section className="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="evidence-delete-title">
           <div className="dialog-icon"><Trash2 size={20} /></div>
           <h2 id="evidence-delete-title">Permanently delete {selectedIds.size} evidence payload(s)?</h2>
