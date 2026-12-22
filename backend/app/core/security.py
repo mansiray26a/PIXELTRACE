@@ -33,7 +33,10 @@ def _secret() -> str:
     if not secret or len(secret) < 32:
         raise HTTPException(
             status_code=503,
-            detail="API authentication is not configured. Set a unique signing key and account credentials.",
+            detail=(
+                "API authentication is unavailable. Set AUTH_SIGNING_KEY to a unique "
+                "value of at least 32 characters in backend/.env."
+            ),
         )
     return secret
 
@@ -58,7 +61,11 @@ def ensure_authentication_configured() -> None:
     if not _credentials_configured():
         raise HTTPException(
             status_code=503,
-            detail="API authentication is not configured. Set a unique signing key and account credentials.",
+            detail=(
+                "API authentication is unavailable. Set AUTH_ADMIN_USERNAME and "
+                "AUTH_ADMIN_PASSWORD (at least 12 characters) in backend/.env. "
+                "Set both optional analyst credentials or leave both blank."
+            ),
         )
 
 

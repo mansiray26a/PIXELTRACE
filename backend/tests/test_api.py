@@ -152,6 +152,20 @@ def test_registration_validates_username_and_prevents_duplicates(client):
     assert duplicate.status_code == 409
 
 
+def test_registration_reports_missing_admin_configuration(client, monkeypatch):
+    monkeypatch.setattr(settings, "auth_admin_username", None)
+    monkeypatch.setattr(settings, "auth_admin_password", None)
+
+    response = client.post(
+        "/api/auth/register",
+        json={"username": "new-analyst", "password": "a-strong-password-123"},
+    )
+
+    assert response.status_code == 503
+    assert "AUTH_ADMIN_USERNAME" in response.json()["detail"]
+    assert "backend/.env" in response.json()["detail"]
+
+
 def test_api_authentication_and_administrator_permissions(client):
     assert client.get("/api/health").status_code == 200
 
