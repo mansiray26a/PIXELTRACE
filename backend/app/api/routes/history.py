@@ -16,6 +16,12 @@ router = APIRouter(prefix="/api/history", tags=["History"])
 
 class DeleteSelectedRequest(BaseModel):
     entry_ids: list[int] = Field(min_length=1, max_length=500)
+    confirm_deletion: bool = False
+
+
+class ClearHistoryRequest(BaseModel):
+    confirm_deletion: bool = False
+    search: str = Field(default="", max_length=255)
 
 
 def _entry_history(entry: HistoryEntry, db: Session) -> dict:
@@ -119,6 +125,8 @@ def delete_selected_history(
     db: Session = Depends(get_db),
     actor: Actor = Depends(require_admin),
 ):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit history-removal confirmation is required")
     synchronize_evidence_storage(db)
     entry_ids = set(payload.entry_ids)
     entries = (
@@ -147,26 +155,34 @@ def delete_selected_history(
 
 @router.delete("")
 def clear_history(
+    payload: ClearHistoryRequest,
     db: Session = Depends(get_db),
     actor: Actor = Depends(require_admin),
 ):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit history-removal confirmation is required")
     synchronize_evidence_storage(db)
-    entries = (
+    query = (
         db.query(HistoryEntry)
         .join(EvidenceFile, EvidenceFile.id == HistoryEntry.evidence_id)
         .filter(
             HistoryEntry.deleted_at.is_(None),
             EvidenceFile.storage_status == "active",
         )
-        .all()
     )
+    normalized_search = payload.search.strip()
+    if normalized_search:
+        query = query.filter(EvidenceFile.original_name.ilike(f"%{normalized_search}%"))
+    entries = query.all()
     deleted_at = datetime.now(timezone.utc)
     for entry in entries:
         entry.deleted_at = deleted_at
+    scope = f" matching {normalized_search!r}" if normalized_search else ""
     db.add(AuditLog(
-        action="history_cleared",
+        action="history_filtered_cleared" if normalized_search else "history_cleared",
         details=(
-            f"Cleared {len(entries)} history entries; original evidence files were retained; "
+            f"Cleared {len(entries)} history entries{scope}; "
+            "original evidence files were retained; "
             f"administrator={actor.username}"
         ),
     ))

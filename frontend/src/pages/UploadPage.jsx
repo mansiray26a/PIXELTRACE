@@ -48,7 +48,11 @@ export default function UploadPage() {
 
   return (
     <AppLayout>
-      <PageTitle eyebrow="EVIDENCE INTAKE" title="Evidence Upload" />
+      <PageTitle
+        eyebrow="WORKSPACE / INTAKE"
+        title="Upload Evidence"
+        description="Register source files, capture integrity hashes, and preserve the original payloads in the configured workspace."
+      />
       <section className="upload-layout">
         <label
           className={dragging ? "dropzone dragging" : "dropzone"}

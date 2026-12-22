@@ -1,16 +1,18 @@
 import { useEffect, useState } from "react";
 import { ArrowLeftRight, ChevronDown, Fingerprint, Trash2, X } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import AppLayout from "../layouts/AppLayout";
 import DuplicateReviewControls from "../components/DuplicateReviewControls";
 import OriginalCopyAnalysis from "../components/OriginalCopyAnalysis";
 import PageTitle from "../components/PageTitle";
+import SelectAllCheckbox from "../components/SelectAllCheckbox";
 import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { formatTimestamp } from "../utils/dateTime";
 
 export default function AnalysisPage() {
   const { user } = useAuth();
+  const location = useLocation();
   const isAdmin = user?.role === "admin";
   const [analysis, setAnalysis] = useState(null);
   const [sessions, setSessions] = useState([]);
@@ -24,6 +26,9 @@ export default function AnalysisPage() {
   const [notice, setNotice] = useState(null);
   const [showHistory, setShowHistory] = useState(false);
   const [dialogAction, setDialogAction] = useState(null);
+  const [selectedResultIds, setSelectedResultIds] = useState(new Set());
+  const [resultDeleteDialog, setResultDeleteDialog] = useState(null);
+  const [resultDeleteBusy, setResultDeleteBusy] = useState(false);
 
   const refreshAnalyses = async () => {
     const { data: nextSessions } = await api.get("/api/analysis");
@@ -109,14 +114,16 @@ export default function AnalysisPage() {
       let response;
       if (dialogAction.type === "selected") {
         response = await api.delete("/api/analysis/selected", {
-          data: { analysis_ids: Array.from(selectedAnalysisIds) },
+          data: { analysis_ids: Array.from(selectedAnalysisIds), confirm_deletion: true },
         });
       } else if (dialogAction.type === "previous") {
-        response = await api.delete("/api/analysis/previous");
+        response = await api.delete("/api/analysis/previous", { data: { confirm_deletion: true } });
       } else if (dialogAction.type === "all") {
-        response = await api.delete("/api/analysis");
+        response = await api.delete("/api/analysis", { data: { confirm_deletion: true } });
       } else {
-        response = await api.delete(`/api/analysis/${dialogAction.analysisId}`);
+        response = await api.delete(`/api/analysis/${dialogAction.analysisId}`, {
+          data: { confirm_deletion: true },
+        });
       }
 
       setDialogAction(null);
@@ -160,6 +167,91 @@ export default function AnalysisPage() {
     } : current);
   };
 
+  const activeResultView = {
+    "exact-duplicates": "exact",
+    "near-duplicates": "near",
+    "comparison-workspace": "all",
+    "review-queue": "pending",
+    "confirmed-findings": "confirmed",
+  }[location.hash.slice(1)] || "all";
+  const resultViewLabels = {
+    exact: "Exact duplicate findings",
+    near: "Potential near-duplicate findings",
+    all: "Comparison workspace",
+    pending: "Review queue",
+    confirmed: "Confirmed findings",
+  };
+  const visibleResults = (analysis?.results || []).filter(result => {
+    if (activeResultView === "exact") return result.classification === "exact_duplicate";
+    if (activeResultView === "near") return result.classification === "potential_near_duplicate";
+    if (activeResultView === "pending") return !result.reviewed;
+    if (activeResultView === "confirmed") return result.review_decision === "confirmed_duplicate";
+    return true;
+  });
+  const selectedVisibleResults = visibleResults.filter(result => selectedResultIds.has(result.id));
+  const allVisibleResultsSelected = visibleResults.length > 0
+    && selectedVisibleResults.length === visibleResults.length;
+  const someVisibleResultsSelected = selectedVisibleResults.length > 0 && !allVisibleResultsSelected;
+  const visibleDeletionUsesIds = !["exact", "near", "all"].includes(activeResultView);
+
+  useEffect(() => {
+    setSelectedResultIds(new Set());
+    const hash = location.hash.slice(1);
+    const targetId = ["evidence-clusters", "analysis-history"].includes(hash)
+      ? hash
+      : "analysis-results-panel";
+    const timer = window.setTimeout(() => {
+      document.getElementById(targetId)?.scrollIntoView({
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        block: "start",
+      });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [location.hash, analysis?.id]);
+
+  const deleteSimilarityResults = async () => {
+    if (!resultDeleteDialog || !analysis) return;
+    setResultDeleteBusy(true);
+    setNotice(null);
+    try {
+      const { data } = ["selected", "matching"].includes(resultDeleteDialog.type)
+        ? await api.delete(`/api/analysis/${analysis.id}/results/selected`, {
+          data: {
+            result_ids: resultDeleteDialog.type === "matching"
+              ? resultDeleteDialog.resultIds
+              : Array.from(selectedResultIds),
+            confirm_deletion: true,
+          },
+        })
+        : await api.delete(`/api/analysis/${analysis.id}/results`, {
+          data: { classification: resultDeleteDialog.classification || null, confirm_deletion: true },
+        });
+      setResultDeleteDialog(null);
+      setSelectedResultIds(new Set());
+      await refreshAnalyses();
+      setNotice({
+        type: "success",
+        message: `${data.deleted_results} finding(s) removed from Analysis #${analysis.id}. Evidence files and retained lifetime pair records were preserved.`,
+      });
+    } catch (requestError) {
+      setNotice({
+        type: "error",
+        message: requestError.response?.data?.detail || "Could not delete the selected analysis findings.",
+      });
+    } finally {
+      setResultDeleteBusy(false);
+    }
+  };
+
+  const toggleVisibleResults = () => {
+    setSelectedResultIds(current => {
+      const next = new Set(current);
+      if (allVisibleResultsSelected) visibleResults.forEach(result => next.delete(result.id));
+      else visibleResults.forEach(result => next.add(result.id));
+      return next;
+    });
+  };
+
   const dialogCopy = dialogAction?.type === "all"
     ? {
       title: "Clear all analysis history?",
@@ -179,7 +271,8 @@ export default function AnalysisPage() {
 
   return (
     <AppLayout>
-      <PageTitle eyebrow="PAIRWISE COMPARISON" title="Duplicate Analysis"
+      <PageTitle eyebrow="ANALYSIS / PAIRWISE COMPARISON" title="Run Analysis"
+        description="Select active evidence, run exact and perceptual comparisons, and record investigator review decisions."
         action={<button className="button primary" onClick={run} disabled={loading || running}><Fingerprint size={17} />{running ? "Analyzing..." : "Run New Analysis"}</button>} />
       {error && <div className="status-message" role="alert">{error}</div>}
       {notice && <div className={`history-notice ${notice.type}`} role={notice.type === "error" ? "alert" : "status"}>
@@ -222,17 +315,68 @@ export default function AnalysisPage() {
             <div className="stat"><span>Potential near pairs</span><strong>{analysis.near_duplicate_count}</strong></div>
             <div className="stat"><span>Average similarity</span><strong>{averageSimilarity === null ? "—" : `${averageSimilarity}%`}</strong><small>Across detected pairs</small></div>
           </section>
-          <section className="panel analysis-results-panel">
+          <section className="panel analysis-results-panel" id="analysis-results-panel">
             <div className="analysis-section-heading">
-              <div><h3>Analysis #{analysis.id} results</h3><p>Threshold ≤ {analysis.near_duplicate_threshold} Hamming distance · {analysis.algorithm}</p></div>
+              <div><h3>{resultViewLabels[activeResultView]}</h3><p>Analysis #{analysis.id} · Threshold ≤ {analysis.near_duplicate_threshold} Hamming distance · {analysis.algorithm}</p></div>
               {isAdmin && <button className="button danger-outline compact" onClick={() => setDialogAction({ type: "single", analysisId: analysis.id })}>Clear This Analysis</button>}
             </div>
-            {!analysis.results.length ? <div className="empty">No exact or potential near-duplicate pairs detected.</div> :
-              <div className="result-list">{analysis.results.map(result => {
+            <nav className="result-view-tabs" aria-label="Analysis result views">
+              <Link className={activeResultView === "all" ? "active" : ""} to="/analysis#comparison-workspace">All findings</Link>
+              <Link className={activeResultView === "exact" ? "active" : ""} to="/analysis#exact-duplicates">Exact duplicates</Link>
+              <Link className={activeResultView === "near" ? "active" : ""} to="/analysis#near-duplicates">Potential near duplicates</Link>
+              <Link className={activeResultView === "pending" ? "active" : ""} to="/analysis#review-queue">Review queue</Link>
+              <Link className={activeResultView === "confirmed" ? "active" : ""} to="/analysis#confirmed-findings">Confirmed</Link>
+            </nav>
+            {isAdmin && <div className="bulk-toolbar analysis-results-toolbar">
+              <div className="bulk-selection">
+                <SelectAllCheckbox
+                  checked={allVisibleResultsSelected}
+                  indeterminate={someVisibleResultsSelected}
+                  disabled={!visibleResults.length}
+                  onChange={toggleVisibleResults}
+                  label="Select all visible findings"
+                />
+                <span>{selectedVisibleResults.length} of {visibleResults.length} visible selected</span>
+                <button className="button ghost compact" disabled={!selectedResultIds.size} onClick={() => setSelectedResultIds(new Set())}>Deselect All</button>
+              </div>
+              <div className="bulk-actions">
+                <button className="button danger-outline compact" disabled={!selectedResultIds.size || selectedResultIds.size > 500 || resultDeleteBusy} onClick={() => setResultDeleteDialog({ type: "selected" })}>
+                  <Trash2 size={14} />Delete Selected
+                </button>
+                <button
+                  className="button danger-outline compact"
+                  disabled={!visibleResults.length || (visibleDeletionUsesIds && visibleResults.length > 500) || resultDeleteBusy}
+                  title={visibleDeletionUsesIds && visibleResults.length > 500 ? "Select and delete findings in batches of 500 or fewer." : undefined}
+                  onClick={() => setResultDeleteDialog({
+                    type: ["exact", "near", "all"].includes(activeResultView) ? "classification" : "matching",
+                    classification: activeResultView === "exact" ? "exact_duplicate"
+                      : activeResultView === "near" ? "potential_near_duplicate" : null,
+                    resultIds: visibleResults.map(result => result.id),
+                  })}
+                >
+                  <Trash2 size={14} />Delete All Visible
+                </button>
+              </div>
+            </div>}
+            {!analysis.results.length ? <div className="empty">No exact or potential near-duplicate pairs detected.</div>
+              : !visibleResults.length ? <div className="empty">No findings in this view.</div> :
+              <div className="result-list">{visibleResults.map(result => {
                 const evidenceA = fileById(result.evidence_a_id);
                 const evidenceB = fileById(result.evidence_b_id);
                 return (
                   <div className="result-row" key={result.id}>
+                    {isAdmin && <input
+                      className="history-checkbox"
+                      type="checkbox"
+                      aria-label={`Select finding ${result.id}`}
+                      checked={selectedResultIds.has(result.id)}
+                      onChange={() => setSelectedResultIds(current => {
+                        const next = new Set(current);
+                        if (next.has(result.id)) next.delete(result.id);
+                        else next.add(result.id);
+                        return next;
+                      })}
+                    />}
                     <span className={`badge ${result.classification}`}>{result.classification.replaceAll("_", " ")}</span>
                     <div><strong>{evidenceA?.original_name || `Evidence #${result.evidence_a_id}`}</strong><small>{evidenceA?.sha256 ? `${evidenceA.sha256.slice(0, 16)}...` : "SHA-256 unavailable"}</small></div>
                     <ArrowLeftRight size={16} />
@@ -244,7 +388,7 @@ export default function AnalysisPage() {
                 );
               })}</div>}
           </section>
-          <section className="panel analysis-clusters-panel">
+          <section className="panel analysis-clusters-panel" id="evidence-clusters">
             <div className="analysis-section-heading">
               <div><h3>Evidence Clusters</h3><p>Only recorded pairwise matches are grouped. Dismissed comparisons are excluded; resemblance is not inferred transitively.</p></div>
               <span className="muted">{analysis.clusters?.length || 0} cluster(s)</span>
@@ -282,7 +426,7 @@ export default function AnalysisPage() {
 
         <OriginalCopyAnalysis files={files} analysis={analysis} results={analysis?.results || []} />
 
-        <section className="panel analysis-history-panel">
+        <section className="panel analysis-history-panel" id="analysis-history">
           <div className="analysis-section-heading">
             <div><h3>Previous analysis sessions</h3><p>Only the latest session is shown by default.</p></div>
             <button className="button ghost compact" onClick={() => setShowHistory(value => !value)}>
@@ -339,6 +483,28 @@ export default function AnalysisPage() {
             <div className="dialog-actions">
               <button className="button ghost" disabled={deleting} onClick={() => setDialogAction(null)}>Cancel</button>
               <button className="button primary" disabled={deleting} onClick={deleteConfirmed}>{deleting ? "Deleting..." : "Confirm Delete"}</button>
+            </div>
+          </section>
+        </div>
+      )}
+      {resultDeleteDialog && isAdmin && (
+        <div className="dialog-backdrop" role="presentation" onMouseDown={event => {
+          if (event.target === event.currentTarget && !resultDeleteBusy) setResultDeleteDialog(null);
+        }}>
+          <section className="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="result-delete-title">
+            <div className="dialog-icon"><Trash2 size={20} /></div>
+            <h2 id="result-delete-title">Delete analysis findings?</h2>
+            <p>
+              This removes {resultDeleteDialog.type === "selected"
+                ? `${selectedResultIds.size} selected finding(s)`
+                : `${resultDeleteDialog.resultIds?.length ?? visibleResults.length} visible finding(s)`} from Analysis #{analysis?.id}.
+              Original evidence, SHA-256 records, and retained lifetime pair history will remain untouched.
+            </p>
+            <div className="dialog-actions">
+              <button className="button ghost" disabled={resultDeleteBusy} onClick={() => setResultDeleteDialog(null)}>Cancel</button>
+              <button className="button primary" disabled={resultDeleteBusy} onClick={deleteSimilarityResults}>
+                {resultDeleteBusy ? "Deleting..." : "Confirm Delete"}
+              </button>
             </div>
           </section>
         </div>

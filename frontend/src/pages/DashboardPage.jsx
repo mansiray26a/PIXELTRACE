@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Fingerprint, MoreHorizontal, Trash2, X } from "lucide-react";
+import { Archive, ChevronRight, Fingerprint, MoreHorizontal, Trash2, X } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Link } from "react-router-dom";
 import AppLayout from "../layouts/AppLayout";
 import PageTitle from "../components/PageTitle";
 import { useAuth } from "../context/AuthContext";
@@ -220,12 +221,14 @@ export default function DashboardPage() {
     setAnalysisNotice(null);
     try {
       const response = analysisDeleteDialog.type === "all"
-        ? await api.delete("/api/analysis")
+        ? await api.delete("/api/analysis", { data: { confirm_deletion: true } })
         : analysisDeleteDialog.type === "selected"
           ? await api.delete("/api/analysis/selected", {
-            data: { analysis_ids: Array.from(selectedAnalysisIds) },
+            data: { analysis_ids: Array.from(selectedAnalysisIds), confirm_deletion: true },
           })
-          : await api.delete(`/api/analysis/${analysisDeleteDialog.analysisId}`);
+          : await api.delete(`/api/analysis/${analysisDeleteDialog.analysisId}`, {
+            data: { confirm_deletion: true },
+          });
       setAnalysisDeleteDialog(null);
       setSelectedAnalysisIds(new Set());
       const [activityRefreshed, refreshedSessions] = await Promise.all([
@@ -262,12 +265,11 @@ export default function DashboardPage() {
   const currentStatistics = statistics?.current_workspace;
   const currentAnalysis = statistics?.current_analysis;
   const overallStatistics = statistics?.overall;
-  const chart = currentStatistics ? [
-    { name: "Uploaded evidence", value: currentStatistics.current_uploaded_files },
-    { name: "Unique contents", value: currentStatistics.current_unique_evidence_contents ?? currentStatistics.current_unique_image_contents },
-    { name: "Exact duplicate pairs", value: currentStatistics.current_exact_duplicate_pairs },
-    { name: "Potential near pairs", value: currentStatistics.current_potential_near_duplicate_pairs },
-  ] : [];
+  const chart = analysisSessions.slice(0, 8).reverse().map(session => ({
+    name: `#${session.id}`,
+    exact: session.exact_duplicate_count,
+    near: session.near_duplicate_count,
+  }));
   const resetDashboardView = () => {
     const alreadyReset = analysisScope === "latest" && !startDate && !endDate;
     setAnalysisScope("latest");
@@ -283,7 +285,8 @@ export default function DashboardPage() {
 
   return (
     <AppLayout>
-      <PageTitle eyebrow="INVESTIGATION OVERVIEW" title="Forensic Dashboard"
+      <PageTitle eyebrow="WORKSPACE / OVERVIEW" title="Investigation Overview"
+        description="A live view of active evidence, current findings, investigator workload, and retained activity."
         action={<button className="button primary" onClick={runAnalysis} disabled={running}><Fingerprint size={17} />{running ? "Analyzing..." : "Run Analysis"}</button>} />
       {error && <div className="status-message">{error}</div>}
       {analysisNotice && <div className={`history-notice ${analysisNotice.type}`} role={analysisNotice.type === "error" ? "alert" : "status"}>
@@ -297,18 +300,21 @@ export default function DashboardPage() {
         </header>
         <div className="stat-grid">
           {[
-            ["Currently Uploaded Files", currentStatistics?.current_uploaded_files, "Active evidence payloads verified in the upload workspace"],
-            ["Currently Unique Evidence Contents", currentStatistics?.current_unique_evidence_contents ?? currentStatistics?.current_unique_image_contents, "Distinct SHA-256 hashes for active evidence"],
-            ["Current Exact Duplicate Pairs", currentStatistics?.current_exact_duplicate_pairs, "Distinct exact pairs in the selected current analysis scope"],
-            ["Current Potential Near-Duplicate Pairs", currentStatistics?.current_potential_near_duplicate_pairs, "Distinct near pairs in the selected current analysis scope"],
-            ["Pending Investigator Reviews", currentStatistics?.pending_investigator_reviews, "Unreviewed detected pairs in the selected current analysis scope"],
-            ["Current Evidence Clusters", currentStatistics?.current_evidence_clusters, "Conservative groups; every pair in a group must match"],
-            ["Confirmed Duplicate Groups", currentStatistics?.confirmed_duplicate_groups, "Groups formed only from investigator-confirmed pair decisions"],
+            ["Currently Uploaded Files", currentStatistics?.current_uploaded_files, "Active evidence payloads verified in the workspace"],
+            ["Currently Unique Contents", currentStatistics?.current_unique_evidence_contents ?? currentStatistics?.current_unique_image_contents, "Distinct SHA-256 hashes for active evidence"],
+            ["Current Exact Duplicate Pairs", currentStatistics?.current_exact_duplicate_pairs, "Distinct exact pairs in the selected analysis scope"],
+            ["Current Potential Near Pairs", currentStatistics?.current_potential_near_duplicate_pairs, "Distinct near pairs in the selected analysis scope"],
           ].map(([label, value, description]) => (
             <div className="stat" key={label}><span>{label}</span><strong>{statisticsLoading ? "…" : value ?? "—"}</strong><small>{description}</small></div>
           ))}
         </div>
         {statistics && currentStatistics?.current_uploaded_files === 0 && !statisticsLoading && <div className="empty statistics-empty">No active evidence is currently available. Historical upload and analysis records remain preserved.</div>}
+      </section>
+      <section className="investigation-queue-strip" aria-label="Investigation workload">
+        <div><span>Pending reviews</span><strong>{statisticsLoading ? "…" : currentStatistics?.pending_investigator_reviews ?? 0}</strong></div>
+        <div><span>Evidence clusters</span><strong>{statisticsLoading ? "…" : currentStatistics?.current_evidence_clusters ?? 0}</strong></div>
+        <div><span>Confirmed groups</span><strong>{statisticsLoading ? "…" : currentStatistics?.confirmed_duplicate_groups ?? 0}</strong></div>
+        <Link to="/analysis#review-queue">Open investigation queue <ChevronRight size={14} /></Link>
       </section>
       <section className="statistics-section current-analysis-statistics">
         <header className="statistics-section-header">
@@ -392,8 +398,6 @@ export default function DashboardPage() {
           {[
             ["Total Files Ever Uploaded", overallStatistics?.total_files_ever_uploaded, "Retained evidence lifecycle and upload audit records"],
             ["Total Analyses Performed", overallStatistics?.total_analyses_performed, "Completed analysis runs, including deleted sessions"],
-            ["Total Exact Duplicate Pairs Detected", overallStatistics?.total_exact_duplicate_pairs_detected, "Distinct evidence-ID pairs; repeated runs are deduplicated"],
-            ["Total Potential Near-Duplicate Pairs Detected", overallStatistics?.total_potential_near_duplicate_pairs_detected, "Distinct evidence-ID pairs, excluding exact pairs"],
             ["Total Files Permanently Deleted", overallStatistics?.total_files_permanently_deleted, "Payloads deleted by explicit confirmation; evidence records retained"],
             ["Total Unique Evidence Records Processed", overallStatistics?.total_unique_evidence_records_processed, "Distinct evidence IDs recorded in retained analysis history"],
           ].map(([label, value, description]) => (
@@ -420,24 +424,39 @@ export default function DashboardPage() {
         </button>
       </section>}
       <section className="dashboard-grid">
-        <article className="panel"><h3>Analysis statistics</h3>
-          {statisticsLoading ? <div className="empty">Updating database statistics…</div>
-            : statistics && chart.some(item => item.value > 0) ? <div className="chart">
+        <article className="panel trend-panel">
+          <header className="dashboard-panel-header"><div><h3>Analysis trends</h3><p>Exact and potential near-duplicate findings across recent completed sessions.</p></div><Link to="/analysis#analysis-history">View history <ChevronRight size={14} /></Link></header>
+          {!analysisSessionsLoaded && !analysisSessionsError ? <div className="empty">Loading analysis sessions…</div>
+            : chart.length ? <div className="chart">
               <ResponsiveContainer width="100%" height="100%"><BarChart data={chart}>
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" /><XAxis dataKey="name" stroke="var(--text-muted)" interval={0} angle={-12} textAnchor="end" height={65} />
+                <CartesianGrid strokeDasharray="2 4" stroke="var(--border)" /><XAxis dataKey="name" stroke="var(--text-muted)" />
                 <YAxis allowDecimals={false} stroke="var(--text-muted)" /><Tooltip contentStyle={{ background: "var(--surface-card)", border: "1px solid var(--border)", color: "var(--text-primary)" }} />
-                <Bar dataKey="value" fill="var(--accent-crimson)" radius={[3, 3, 0, 0]} />
+                <Bar dataKey="exact" name="Exact pairs" fill="var(--accent-crimson)" radius={[2, 2, 0, 0]} />
+                <Bar dataKey="near" name="Potential near pairs" fill="var(--accent-burgundy)" radius={[2, 2, 0, 0]} />
               </BarChart></ResponsiveContainer>
-            </div> : statisticsError ? <div className="empty">Statistics unavailable. Use Refresh Statistics to retry.</div>
-              : <div className="empty">No uploaded evidence or analysis pairs match this view.</div>}
+            </div> : analysisSessionsError ? <div className="empty">Analysis trend data is unavailable. Use Refresh Statistics to retry.</div>
+              : <div className="empty">No completed analysis sessions yet. Run an analysis to create a trend.</div>}
+        </article>
+        <article className="panel latest-evidence-panel">
+          <header className="dashboard-panel-header"><div><h3>Latest evidence</h3><p>Most recently registered active records.</p></div><Link to="/library">All evidence <ChevronRight size={14} /></Link></header>
+          {summary?.recent_evidence?.length ? <div className="latest-evidence-list">
+            {summary.recent_evidence.map(file => (
+              <Link className="latest-evidence-row" key={file.id} to="/library">
+                <span className="latest-evidence-icon"><Archive size={15} /></span>
+                <span><strong>{file.original_name}</strong><small>Evidence #{file.id} · {file.format || "Exact-only"} · {(file.file_size / 1024).toFixed(1)} KB</small></span>
+                <small>{formatTimestamp(file.created_at)}</small>
+              </Link>
+            ))}
+          </div> : <div className="empty">{error || "No active evidence has been uploaded yet."}</div>}
         </article>
         {summary ? <article className="panel activity-panel">
           <header className="activity-panel-header">
-            <div><h3>Recent Audit Activity</h3><small>{activity.length} visible item(s)</small></div>
+            <div><h3>Recent audit activity</h3><small>{activity.length} visible item(s)</small></div>
             <div className="activity-panel-actions">
               {isAdmin && <button className="button danger-outline compact" disabled={!activity.length || activityBusy} onClick={() => setActivityDialog("clear")}>
                 <Trash2 size={14} />Clear Visible Activity
               </button>}
+              {isAdmin && <Link className="button ghost compact" to="/audit">Audit history</Link>}
             </div>
           </header>
           {activityNotice && <div className={`history-notice ${activityNotice.type}`} role={activityNotice.type === "error" ? "alert" : "status"}>

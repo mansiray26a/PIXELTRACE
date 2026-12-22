@@ -59,6 +59,7 @@ export default function AccessRequestsPage() {
       <PageTitle
         eyebrow="ACCESS CONTROL"
         title="Account Requests"
+        description="Review legacy pending analyst access requests. Newly registered analyst accounts are active immediately."
         action={<button className="button ghost" type="button" onClick={loadRequests} disabled={loading}><RefreshCw size={15} />Refresh</button>}
       />
       <p className="access-requests-intro">Review registration requests. Approved accounts receive analyst permissions only; administrator privileges are never self-assigned.</p>

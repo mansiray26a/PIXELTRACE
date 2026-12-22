@@ -99,7 +99,9 @@ def test_registration_activates_analyst_without_admin_credentials(client, monkey
     client.headers["Authorization"] = f"Bearer {analyst_login.json()['access_token']}"
     assert client.get("/api/files").status_code == 200
     assert client.get("/api/auth/registrations/pending").status_code == 403
-    assert client.delete("/api/analysis").status_code == 403
+    assert client.request(
+        "DELETE", "/api/analysis", json={"confirm_deletion": True}
+    ).status_code == 403
 
     with main_module.SessionLocal() as db:
         actions = {entry.action for entry in db.query(AuditLog).all()}
@@ -193,8 +195,11 @@ def test_api_authentication_and_administrator_permissions(client):
     analyst_token = analyst_login.json()["access_token"]
     client.headers["Authorization"] = f"Bearer {analyst_token}"
     assert client.get("/api/files").status_code == 200
-    assert client.delete("/api/analysis").status_code == 403
+    assert client.request(
+        "DELETE", "/api/analysis", json={"confirm_deletion": True}
+    ).status_code == 403
     assert client.post("/api/dashboard/activity/archive-visible").status_code == 403
+    assert client.get("/api/dashboard/audit").status_code == 403
 
     uploaded = client.post(
         "/api/files/upload",
@@ -220,6 +225,52 @@ def test_api_authentication_and_administrator_permissions(client):
     activity = client.get("/api/dashboard").json()["activity"]
     deletion_event = next(item for item in activity if item["action"] == "evidence_permanently_deleted")
     assert "test-admin" in deletion_event["details"]
+    audit_history = client.get("/api/dashboard/audit", params={"limit": 1})
+    assert audit_history.status_code == 200
+    assert audit_history.json()["total"] >= 1
+    assert audit_history.json()["audit_records_deletable"] is False
+
+
+def test_delete_all_evidence_requires_confirmation_and_preserves_forensic_records(client):
+    upload = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("first.png", image_bytes(), "image/png")),
+            ("files", ("second.png", image_bytes("same visual"), "image/png")),
+        ],
+    )
+    evidence_ids = [item["id"] for item in upload.json()["files"]]
+
+    authorization = client.headers.pop("Authorization")
+    unauthorized = client.request(
+        "DELETE",
+        "/api/files/permanent/all",
+        json={"confirm_permanent_deletion": True},
+    )
+    assert unauthorized.status_code == 401
+    client.headers["Authorization"] = authorization
+
+    unconfirmed = client.request("DELETE", "/api/files/permanent/all", json={})
+    assert unconfirmed.status_code == 400
+    deleted = client.request(
+        "DELETE",
+        "/api/files/permanent/all",
+        json={"confirm_permanent_deletion": True},
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] == 2
+    assert client.get("/api/files").json() == []
+
+    inactive_records = client.get("/api/files", params={"include_inactive": True}).json()
+    assert {item["id"] for item in inactive_records} == set(evidence_ids)
+    assert all(item["storage_status"] == "deleted" and item["sha256"] for item in inactive_records)
+
+    with main_module.SessionLocal() as db:
+        assert db.query(EvidenceFile).count() == 2
+        assert db.query(ImageHashRecord).count() == 2
+        assert db.query(AuditLog).filter(
+            AuditLog.action == "evidence_permanently_deleted"
+        ).count() == 2
 
 
 def image_bytes(metadata_text=None):
@@ -306,7 +357,7 @@ def test_health_cors_multi_upload_analysis_and_report(client):
     removed = client.request(
         "DELETE",
         "/api/history/selected",
-        json={"entry_ids": [selected_entry_id]},
+        json={"entry_ids": [selected_entry_id], "confirm_deletion": True},
     )
     assert removed.status_code == 200
     assert removed.json() == {"deleted": 1, "evidence_files_deleted": 0}
@@ -314,7 +365,11 @@ def test_health_cors_multi_upload_analysis_and_report(client):
     assert len(client.get("/api/files").json()) == 3
     assert client.get(f"/api/files/{listing.json()[0]['id']}/image").status_code == 200
 
-    cleared = client.delete("/api/history")
+    cleared = client.request(
+        "DELETE",
+        "/api/history",
+        json={"confirm_deletion": True, "search": ""},
+    )
     assert cleared.status_code == 200
     assert cleared.json() == {"deleted": 2, "evidence_files_deleted": 0}
     assert client.get("/api/history").json()["items"] == []
@@ -503,28 +558,43 @@ def test_analysis_history_deletion_and_selected_evidence_preserve_evidence(clien
     assert [item["id"] for item in history] == [second.json()["id"], first.json()["id"]]
     assert history[1]["average_similarity_percent"] == 100.0
 
-    selected_delete = client.request(
+    unconfirmed_delete = client.request(
         "DELETE",
         "/api/analysis/selected",
         json={"analysis_ids": [first.json()["id"]]},
+    )
+    assert unconfirmed_delete.status_code == 400
+
+    selected_delete = client.request(
+        "DELETE",
+        "/api/analysis/selected",
+        json={"analysis_ids": [first.json()["id"]], "confirm_deletion": True},
     )
     assert selected_delete.status_code == 200
     assert selected_delete.json()["evidence_files_deleted"] == 0
     assert [item["id"] for item in client.get("/api/analysis").json()] == [second.json()["id"]]
 
     third = client.post("/api/analysis/run", json={"evidence_ids": file_ids})
-    previous_delete = client.delete("/api/analysis/previous")
+    previous_delete = client.request(
+        "DELETE", "/api/analysis/previous", json={"confirm_deletion": True}
+    )
     assert previous_delete.status_code == 200
     assert previous_delete.json()["deleted_sessions"] == 1
     assert [item["id"] for item in client.get("/api/analysis").json()] == [third.json()["id"]]
 
     fourth = client.post("/api/analysis/run", json={"evidence_ids": file_ids[:1]})
-    individual_delete = client.delete(f"/api/analysis/{third.json()['id']}")
+    individual_delete = client.request(
+        "DELETE",
+        f"/api/analysis/{third.json()['id']}",
+        json={"confirm_deletion": True},
+    )
     assert individual_delete.status_code == 200
     assert [item["id"] for item in client.get("/api/analysis").json()] == [fourth.json()["id"]]
 
     fifth = client.post("/api/analysis/run", json={"evidence_ids": file_ids})
-    all_delete = client.delete("/api/analysis")
+    all_delete = client.request(
+        "DELETE", "/api/analysis", json={"confirm_deletion": True}
+    )
     assert all_delete.status_code == 200
     assert all_delete.json()["deleted_sessions"] == 2
     assert client.get("/api/analysis").json() == []
@@ -554,6 +624,77 @@ def test_analysis_history_deletion_and_selected_evidence_preserve_evidence(clien
             "all_analysis_sessions_cleared",
         }
         assert db.query(AuditLog).filter(AuditLog.action == "analysis_completed").count() == 5
+
+
+def test_bulk_delete_analysis_results_preserves_evidence_and_lifetime_pairs(client):
+    upload = client.post(
+        "/api/files/upload",
+        files=[
+            ("files", ("first.png", image_bytes(), "image/png")),
+            ("files", ("exact.png", image_bytes(), "image/png")),
+            ("files", ("near.png", image_bytes("same pixels"), "image/png")),
+        ],
+    )
+    evidence_ids = [item["id"] for item in upload.json()["files"]]
+    analysis = client.post("/api/analysis/run", json={}).json()
+    analysis_id = analysis["id"]
+    exact = next(item for item in analysis["results"] if item["classification"] == "exact_duplicate")
+
+    authorization = client.headers.pop("Authorization")
+    analyst = client.post(
+        "/api/auth/login",
+        json={"username": "test-analyst", "password": "test-analyst-password-123"},
+    ).json()
+    client.headers["Authorization"] = f"Bearer {analyst['access_token']}"
+    forbidden = client.request(
+        "DELETE",
+        f"/api/analysis/{analysis_id}/results/selected",
+        json={"result_ids": [exact["id"]], "confirm_deletion": True},
+    )
+    assert forbidden.status_code == 403
+    client.headers["Authorization"] = authorization
+
+    unconfirmed = client.request(
+        "DELETE",
+        f"/api/analysis/{analysis_id}/results",
+        json={"classification": "exact_duplicate"},
+    )
+    assert unconfirmed.status_code == 400
+    deleted_exact = client.request(
+        "DELETE",
+        f"/api/analysis/{analysis_id}/results/selected",
+        json={"result_ids": [exact["id"]], "confirm_deletion": True},
+    )
+    assert deleted_exact.status_code == 200
+    assert deleted_exact.json()["deleted_results"] == 1
+    refreshed = client.get(f"/api/analysis/{analysis_id}").json()
+    assert refreshed["exact_duplicate_count"] == 0
+    assert all(item["id"] != exact["id"] for item in refreshed["results"])
+
+    deleted_near = client.request(
+        "DELETE",
+        f"/api/analysis/{analysis_id}/results",
+        json={"classification": "potential_near_duplicate", "confirm_deletion": True},
+    )
+    assert deleted_near.status_code == 200
+    assert deleted_near.json()["near_duplicate_count"] == 0
+    assert len(client.get("/api/files").json()) == 3
+    lifetime = client.get("/api/dashboard/statistics").json()["overall"]
+    assert lifetime["total_exact_duplicate_pairs_detected"] == 1
+    assert lifetime["total_potential_near_duplicate_pairs_detected"] >= 1
+    assert client.get(f"/api/analysis/{analysis_id}").json()["results"] == []
+
+    with main_module.SessionLocal() as db:
+        assert db.query(AnalysisPairHistory).filter(
+            AnalysisPairHistory.analysis_id == analysis_id
+        ).count() >= 1
+        assert db.query(AuditLog).filter(
+            AuditLog.action == "analysis_results_deleted"
+        ).count() == 2
+        assert {
+            item.id
+            for item in db.query(EvidenceFile).filter(EvidenceFile.id.in_(evidence_ids)).all()
+        } == set(evidence_ids)
 
 
 def test_dashboard_statistics_use_database_pairs_and_ignore_archived_activity(client):
@@ -708,7 +849,11 @@ def test_current_and_lifetime_statistics_survive_permanent_evidence_and_analysis
     assert stats["overall"]["total_exact_duplicate_pairs_detected"] == 3
     assert stats["overall"]["total_unique_evidence_records_processed"] == 3
 
-    deleted_analysis = client.delete(f"/api/analysis/{analysis.json()['id']}")
+    deleted_analysis = client.request(
+        "DELETE",
+        f"/api/analysis/{analysis.json()['id']}",
+        json={"confirm_deletion": True},
+    )
     assert deleted_analysis.status_code == 200
     stats_after_analysis_delete = client.get("/api/dashboard/statistics").json()
     assert stats_after_analysis_delete["current_workspace"]["current_uploaded_files"] == 3

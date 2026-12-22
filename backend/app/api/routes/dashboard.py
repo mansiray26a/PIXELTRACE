@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.database.db import get_db
@@ -271,6 +271,13 @@ def dashboard_summary(db: Session = Depends(get_db)):
         .filter(EvidenceFile.storage_status == "active")
         .all()
     )
+    recent_evidence = (
+        db.query(EvidenceFile)
+        .filter(EvidenceFile.storage_status == "active")
+        .order_by(EvidenceFile.created_at.desc(), EvidenceFile.id.desc())
+        .limit(5)
+        .all()
+    )
     return {
         "total_files": len(active_evidence),
         "unique_images": len({item.sha256 for item in active_evidence if item.sha256}),
@@ -278,6 +285,17 @@ def dashboard_summary(db: Session = Depends(get_db)):
         "near_duplicate_count": latest.near_duplicate_count if latest else 0,
         "latest_analysis_id": latest.id if latest else None,
         "latest_analysis_at": as_utc(latest.completed_at) if latest else None,
+        "recent_evidence": [
+            {
+                "id": item.id,
+                "original_name": item.original_name,
+                "format": item.format,
+                "file_size": item.file_size,
+                "sha256": item.sha256,
+                "created_at": as_utc(item.created_at),
+            }
+            for item in recent_evidence
+        ],
         "activity": [
             {
                 "id": item.id,
@@ -287,6 +305,54 @@ def dashboard_summary(db: Session = Depends(get_db)):
             }
             for item in activity
         ],
+    }
+
+
+@router.get("/audit")
+def audit_history(
+    search: str = Query(default="", max_length=255),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _admin: Actor = Depends(require_admin),
+):
+    query = db.query(AuditLog)
+    normalized_search = search.strip()
+    if normalized_search:
+        term = f"%{normalized_search}%"
+        query = query.filter(or_(
+            AuditLog.action.ilike(term),
+            AuditLog.details.ilike(term),
+        ))
+
+    total = query.count()
+    entries = (
+        query.order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    archived_ids = {
+        audit_id
+        for (audit_id,) in db.query(AuditActivityArchive.audit_log_id)
+        .filter(AuditActivityArchive.audit_log_id.in_([entry.id for entry in entries]))
+        .all()
+    } if entries else set()
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "items": [
+            {
+                "id": entry.id,
+                "action": entry.action,
+                "details": entry.details,
+                "created_at": as_utc(entry.created_at),
+                "archived_from_dashboard_feed": entry.id in archived_ids,
+            }
+            for entry in entries
+        ],
+        "audit_records_deletable": False,
     }
 
 

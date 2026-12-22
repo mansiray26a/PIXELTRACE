@@ -4,7 +4,11 @@ import PageTitle from "../components/PageTitle";
 export default function AboutPage() {
   return (
     <AppLayout>
-      <PageTitle eyebrow="METHOD & LIMITATIONS" title="About PIXELTRACE" />
+      <PageTitle
+        eyebrow="REFERENCE / FORENSIC METHOD"
+        title="Method & Limitations"
+        description="Understand what PIXELTRACE compares, what it preserves, and what its similarity findings cannot establish."
+      />
       <section className="about-grid">
         <article className="panel"><h3>Purpose</h3><p>PIXELTRACE helps investigators locate exact and visually related image evidence. It is a review aid, not an attribution or authenticity determination tool.</p></article>
         <article className="panel"><h3>Methodology</h3><p>SHA-256 identifies exact file contents. A perceptual hash compares visual structure; Hamming distance and a configurable threshold identify potential near duplicates.</p></article>

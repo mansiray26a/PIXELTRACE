@@ -41,6 +41,10 @@ class PermanentDeleteRequest(BaseModel):
     confirm_permanent_deletion: bool = False
 
 
+class PermanentDeleteAllRequest(BaseModel):
+    confirm_permanent_deletion: bool = False
+
+
 def _discard(paths: list[Path]) -> None:
     for path in paths:
         path.unlink(missing_ok=True)
@@ -254,6 +258,21 @@ def permanently_delete_evidence(
     if len(evidence_ids) != len(payload.evidence_ids):
         raise HTTPException(400, "evidence_ids cannot contain duplicates")
 
+    return _permanently_delete_evidence_ids(evidence_ids, db, actor)
+
+
+def _permanently_delete_evidence_ids(
+    evidence_ids: list[int],
+    db: Session,
+    actor: Actor,
+):
+    if not evidence_ids:
+        return {
+            "deleted": 0,
+            "failed": [],
+            "evidence_records_preserved": True,
+            "sha256_records_preserved": True,
+        }
     synchronize_evidence_storage(db)
     evidence_items = (
         db.query(EvidenceFile)
@@ -367,6 +386,25 @@ def permanently_delete_evidence(
     if failed:
         return JSONResponse(status_code=207, content=result)
     return result
+
+
+@router.delete("/permanent/all")
+def permanently_delete_all_evidence(
+    payload: PermanentDeleteAllRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    if not payload.confirm_permanent_deletion:
+        raise HTTPException(400, "Explicit permanent-deletion confirmation is required")
+    synchronize_evidence_storage(db)
+    evidence_ids = [
+        evidence_id
+        for (evidence_id,) in db.query(EvidenceFile.id)
+        .filter(EvidenceFile.storage_status == "active")
+        .order_by(EvidenceFile.id)
+        .all()
+    ]
+    return _permanently_delete_evidence_ids(evidence_ids, db, actor)
 
 
 @router.get("/{file_id}/image")

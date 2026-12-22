@@ -35,6 +35,21 @@ IMAGE_FORMATS = {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}
 
 class DeleteSelectedAnalysesRequest(BaseModel):
     analysis_ids: list[int] = Field(min_length=1)
+    confirm_deletion: bool = False
+
+
+class ConfirmAnalysisDeletionRequest(BaseModel):
+    confirm_deletion: bool = False
+
+
+class DeleteSelectedSimilarityResultsRequest(BaseModel):
+    result_ids: list[int] = Field(min_length=1, max_length=500)
+    confirm_deletion: bool = False
+
+
+class DeleteSimilarityResultsRequest(BaseModel):
+    classification: Literal["exact_duplicate", "potential_near_duplicate"] | None = None
+    confirm_deletion: bool = False
 
 
 class ReviewResultRequest(BaseModel):
@@ -87,6 +102,81 @@ def _delete_analysis_sessions(
         "deleted_sessions": len(ids),
         "deleted_results": deleted_results,
         "evidence_files_deleted": 0,
+    }
+
+
+def _delete_similarity_results(
+    db: Session,
+    analysis_id: int,
+    actor: Actor,
+    result_ids: list[int] | None = None,
+    classification: str | None = None,
+) -> dict:
+    session = db.get(AnalysisSession, analysis_id)
+    if session is None:
+        raise HTTPException(404, "Analysis session not found")
+    if session.status == "running":
+        raise HTTPException(409, "Results from a running analysis cannot be deleted")
+
+    query = db.query(SimilarityResult).filter(SimilarityResult.analysis_id == analysis_id)
+    if result_ids is not None:
+        unique_ids = set(result_ids)
+        if len(unique_ids) != len(result_ids):
+            raise HTTPException(400, "result_ids cannot contain duplicates")
+        query = query.filter(SimilarityResult.id.in_(unique_ids))
+    if classification:
+        query = query.filter(SimilarityResult.classification == classification)
+
+    results = query.all()
+    if result_ids is not None and len(results) != len(result_ids):
+        raise HTTPException(404, "One or more selected analysis results were not found")
+    if not results:
+        return {
+            "deleted_results": 0,
+            "exact_duplicate_count": session.exact_duplicate_count,
+            "near_duplicate_count": session.near_duplicate_count,
+            "evidence_files_deleted": 0,
+            "historical_pair_records_preserved": True,
+        }
+
+    deleted_ids = [result.id for result in results]
+    for result in results:
+        db.delete(result)
+    db.flush()
+    session.exact_duplicate_count = (
+        db.query(func.count(SimilarityResult.id))
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            SimilarityResult.classification == "exact_duplicate",
+        )
+        .scalar()
+        or 0
+    )
+    session.near_duplicate_count = (
+        db.query(func.count(SimilarityResult.id))
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            SimilarityResult.classification == "potential_near_duplicate",
+        )
+        .scalar()
+        or 0
+    )
+    scope = f"classification={classification}" if classification else "all classifications"
+    db.add(AuditLog(
+        action="analysis_results_deleted",
+        details=(
+            f"Deleted analysis results {deleted_ids} from analysis {analysis_id} ({scope}); "
+            "original evidence and retained lifetime pair history were preserved; "
+            f"administrator={actor.username}"
+        ),
+    ))
+    db.commit()
+    return {
+        "deleted_results": len(results),
+        "exact_duplicate_count": session.exact_duplicate_count,
+        "near_duplicate_count": session.near_duplicate_count,
+        "evidence_files_deleted": 0,
+        "historical_pair_records_preserved": True,
     }
 
 
@@ -284,6 +374,8 @@ def delete_selected_analysis_sessions(
     db: Session = Depends(get_db),
     actor: Actor = Depends(require_admin),
 ):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit analysis-deletion confirmation is required")
     return _delete_analysis_sessions(
         db, payload.analysis_ids, "analysis_sessions_deleted", actor
     )
@@ -291,9 +383,12 @@ def delete_selected_analysis_sessions(
 
 @router.delete("/previous")
 def delete_previous_analysis_sessions(
+    payload: ConfirmAnalysisDeletionRequest,
     db: Session = Depends(get_db),
     actor: Actor = Depends(require_admin),
 ):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit analysis-deletion confirmation is required")
     latest = (
         db.query(AnalysisSession)
         .order_by(AnalysisSession.created_at.desc(), AnalysisSession.id.desc())
@@ -312,9 +407,12 @@ def delete_previous_analysis_sessions(
 
 @router.delete("")
 def delete_all_analysis_sessions(
+    payload: ConfirmAnalysisDeletionRequest,
     db: Session = Depends(get_db),
     actor: Actor = Depends(require_admin),
 ):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit analysis-deletion confirmation is required")
     ids = [session_id for (session_id,) in db.query(AnalysisSession.id).all()]
     return _delete_analysis_sessions(db, ids, "all_analysis_sessions_cleared", actor)
 
@@ -322,11 +420,48 @@ def delete_all_analysis_sessions(
 @router.delete("/{analysis_id}")
 def delete_analysis_session(
     analysis_id: int,
+    payload: ConfirmAnalysisDeletionRequest,
     db: Session = Depends(get_db),
     actor: Actor = Depends(require_admin),
 ):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit analysis-deletion confirmation is required")
     return _delete_analysis_sessions(
         db, [analysis_id], "analysis_session_deleted", actor
+    )
+
+
+@router.delete("/{analysis_id}/results/selected")
+def delete_selected_similarity_results(
+    analysis_id: int,
+    payload: DeleteSelectedSimilarityResultsRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit result-deletion confirmation is required")
+    return _delete_similarity_results(
+        db,
+        analysis_id,
+        actor,
+        result_ids=payload.result_ids,
+    )
+
+
+@router.delete("/{analysis_id}/results")
+def delete_similarity_results(
+    analysis_id: int,
+    payload: DeleteSimilarityResultsRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit result-deletion confirmation is required")
+    return _delete_similarity_results(
+        db,
+        analysis_id,
+        actor,
+        classification=payload.classification,
     )
 
 

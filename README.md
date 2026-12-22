@@ -76,8 +76,9 @@ Open `http://localhost:5173`. Configure the frontend API address with `VITE_API_
 - `POST /api/dashboard/activity/archive-selected` — body `{"audit_ids": [1, 2]}`; hides selected dashboard activity entries
 - `POST /api/dashboard/activity/archive-visible` — archives activity from the dashboard feed
 - `GET /api/history?search=<filename>`
-- `DELETE /api/history/selected` — body `{"entry_ids": [1, 2]}`; removes history visibility only
-- `DELETE /api/history` — clears history visibility only
+- `DELETE /api/history/selected` — body `{"entry_ids": [1, 2], "confirm_deletion": true}`; removes history visibility only
+- `DELETE /api/history` — body `{"confirm_deletion": true, "search": ""}`; clears all or matching history visibility only
+- `GET /api/dashboard/audit` — administrator-only protected audit history
 - `POST /api/files/upload` — multipart field `files`, supports multiple images
 - `GET /api/files?include_inactive=true` — include missing, inconsistent, and permanently deleted evidence records
 - `DELETE /api/files/permanent` — body `{"evidence_ids": [1, 2], "confirm_permanent_deletion": true}`; removes payloads only after explicit confirmation and retains database evidence/hash records
@@ -86,10 +87,12 @@ Open `http://localhost:5173`. Configure the frontend API address with `VITE_API_
 - `POST /api/analysis/run` — optional JSON fields `hash_size`, `near_duplicate_threshold`, and selected `evidence_ids`
 - `GET /api/analysis` — analysis-session history
 - `GET /api/analysis/{analysis_id}`
-- `DELETE /api/analysis/{analysis_id}` — delete one session and its pairwise results only
-- `DELETE /api/analysis/selected` — body `{"analysis_ids": [1, 2]}`; delete selected sessions and results
-- `DELETE /api/analysis/previous` — delete sessions except the latest
-- `DELETE /api/analysis` — clear all analysis sessions and results
+- `DELETE /api/analysis/{analysis_id}` — body `{"confirm_deletion": true}`; delete one session and its pairwise results only
+- `DELETE /api/analysis/selected` — body `{"analysis_ids": [1, 2], "confirm_deletion": true}`; delete selected sessions and results
+- `DELETE /api/analysis/previous` — body `{"confirm_deletion": true}`; delete sessions except the latest
+- `DELETE /api/analysis` — body `{"confirm_deletion": true}`; clear all analysis sessions and results
+- `DELETE /api/analysis/{analysis_id}/results/selected` — body `{"result_ids": [1, 2], "confirm_deletion": true}`; delete selected pair results only
+- `DELETE /api/analysis/{analysis_id}/results` — body `{"classification": "exact_duplicate", "confirm_deletion": true}`; delete all results or one classification from a session
 - `GET /api/reports/{analysis_id}` — PDF response
 - `GET /api/provenance/compare/{evidence_a_id}/{evidence_b_id}` — side-by-side metadata/hash findings and recorded assessments
 - `POST /api/provenance/assessments` — save investigator classification, source record, custody notes, and supporting rationale

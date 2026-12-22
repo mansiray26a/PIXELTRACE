@@ -24,7 +24,8 @@ export default function ReportsPage() {
 
   return (
     <AppLayout>
-      <PageTitle eyebrow="FORENSIC DOCUMENTATION" title="Reports"
+      <PageTitle eyebrow="REPORTING / DOCUMENTATION" title="Reports"
+        description="Generate and download PDF reports from persisted analysis sessions and their forensic evidence."
         action={<button className="button primary" onClick={generate} disabled={busy}><BarChart3 size={17} />{busy ? "Analyzing..." : "Generate Analysis"}</button>} />
       {error && <div className="status-message">{error}</div>}
       <section className="panel report-card"><FileText size={38} /><div>

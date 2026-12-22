@@ -19,7 +19,11 @@ export default function ComparisonPage() {
 
   return (
     <AppLayout>
-      <PageTitle eyebrow="FORENSIC REVIEW" title="Evidence Comparison" />
+      <PageTitle
+        eyebrow="ANALYSIS / COMPARISON"
+        title="Comparison Workspace"
+        description="Review two evidence records side by side. Similarity indicates a relationship for investigation, not authenticity or source attribution."
+      />
       {error && <div className="status-message">{error}</div>}
       {files.length === 2 ? <section className="compare">
         {files.map(file => <article className="panel compare-card" key={file.id}>
