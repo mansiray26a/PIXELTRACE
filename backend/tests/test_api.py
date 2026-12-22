@@ -24,7 +24,10 @@ from app.models.models import (
     EvidenceFile,
     EvidenceLifecycleEvent,
     ImageHashRecord,
+    UserAccount,
 )
+from app.core.passwords import verify_password
+from app.core.security import registration_rate_limiter
 
 
 @pytest.fixture
@@ -43,6 +46,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "auth_signing_key", "test-only-signing-key-with-at-least-32-characters")
     monkeypatch.setattr("app.main.engine", engine)
     monkeypatch.setattr("app.main.SessionLocal", testing_sessions)
+    registration_rate_limiter.clear("testclient")
     Base.metadata.create_all(bind=engine)
 
     def override_get_db():
@@ -63,6 +67,89 @@ def client(tmp_path, monkeypatch):
         yield test_client
     app.dependency_overrides.clear()
     engine.dispose()
+
+
+def test_registration_requires_approval_and_grants_analyst_access(client):
+    admin_authorization = client.headers.pop("Authorization")
+    registration = client.post(
+        "/api/auth/register",
+        json={"username": "New.Analyst", "password": "a-strong-password-123"},
+    )
+    client.headers["Authorization"] = admin_authorization
+    assert registration.status_code == 201
+    assert registration.json()["status"] == "pending"
+
+    with main_module.SessionLocal() as db:
+        account = db.query(UserAccount).filter_by(username="new.analyst").one()
+        assert account.password_hash != "a-strong-password-123"
+        assert verify_password("a-strong-password-123", account.password_hash)
+        account_id = account.id
+
+    pending_login = client.post(
+        "/api/auth/login",
+        json={"username": "new.analyst", "password": "a-strong-password-123"},
+    )
+    assert pending_login.status_code == 403
+    assert "approval" in pending_login.json()["detail"].lower()
+
+    pending_requests = client.get("/api/auth/registrations/pending")
+    assert pending_requests.status_code == 200
+    assert [item["username"] for item in pending_requests.json()["items"]] == ["new.analyst"]
+    assert pending_requests.json()["items"][0]["created_at"].endswith("+00:00")
+
+    client.headers.pop("Authorization")
+    assert client.get("/api/auth/registrations/pending").status_code == 401
+    client.headers["Authorization"] = admin_authorization
+
+    approval = client.post(f"/api/auth/registrations/{account_id}/approve")
+    assert approval.status_code == 200
+    assert approval.json()["status"] == "active"
+    assert approval.json()["role"] == "analyst"
+    assert approval.json()["approved_by"] == "test-admin"
+    assert approval.json()["approved_at"].endswith("+00:00")
+
+    analyst_login = client.post(
+        "/api/auth/login",
+        json={"username": "NEW.ANALYST", "password": "a-strong-password-123"},
+    )
+    assert analyst_login.status_code == 200
+    assert analyst_login.json()["user"]["role"] == "analyst"
+
+    client.headers["Authorization"] = f"Bearer {analyst_login.json()['access_token']}"
+    assert client.get("/api/files").status_code == 200
+    assert client.get("/api/auth/registrations/pending").status_code == 403
+    assert client.delete("/api/analysis").status_code == 403
+    client.headers["Authorization"] = admin_authorization
+
+    assert client.get("/api/auth/registrations/pending").json()["items"] == []
+    with main_module.SessionLocal() as db:
+        actions = {entry.action for entry in db.query(AuditLog).all()}
+    assert {"account_registration_requested", "account_registration_approved"} <= actions
+
+
+def test_registration_validates_username_and_prevents_duplicates(client):
+    invalid_password = client.post(
+        "/api/auth/register",
+        json={"username": "valid-name", "password": "short"},
+    )
+    assert invalid_password.status_code == 422
+
+    invalid_username = client.post(
+        "/api/auth/register",
+        json={"username": "bad name", "password": "a-strong-password-123"},
+    )
+    assert invalid_username.status_code == 422
+
+    first = client.post(
+        "/api/auth/register",
+        json={"username": "case-name", "password": "a-strong-password-123"},
+    )
+    assert first.status_code == 201
+    duplicate = client.post(
+        "/api/auth/register",
+        json={"username": "Case-Name", "password": "another-strong-password"},
+    )
+    assert duplicate.status_code == 409
 
 
 def test_api_authentication_and_administrator_permissions(client):
@@ -527,10 +614,12 @@ def test_current_and_lifetime_statistics_survive_permanent_evidence_and_analysis
     assert stats["overall"]["total_files_ever_uploaded"] == 7
     assert stats["current_analysis"] == {
         "analysis_id": None,
+        "evidence_files_included": 0,
         "images_included": 0,
         "exact_duplicate_pairs": 0,
         "potential_near_duplicate_pairs": 0,
         "unique_images_analysed": 0,
+        "unique_evidence_contents_analysed": 0,
         "unique_images_complete": True,
         "analysis_datetime": None,
         "status": "not_started",

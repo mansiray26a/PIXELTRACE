@@ -54,6 +54,14 @@ def _credentials_configured() -> bool:
     return admin_ready and analyst_ready and len(_secret()) >= 32
 
 
+def ensure_authentication_configured() -> None:
+    if not _credentials_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="API authentication is not configured. Set a unique signing key and account credentials.",
+        )
+
+
 def _credential_matches(
     candidate_username: str,
     candidate_password: str,
@@ -68,11 +76,7 @@ def _credential_matches(
 
 
 def authenticate(username: str, password: str) -> Actor | None:
-    if not _credentials_configured():
-        raise HTTPException(
-            status_code=503,
-            detail="API authentication is not configured. Set a unique signing key and account credentials.",
-        )
+    ensure_authentication_configured()
     if _credential_matches(
         username, password, settings.auth_admin_username, settings.auth_admin_password
     ):
@@ -167,9 +171,15 @@ def require_admin(actor: Actor = Depends(get_current_actor)) -> Actor:
 
 
 class LoginRateLimiter:
-    def __init__(self, maximum_attempts: int = 5, window_seconds: int = 900):
+    def __init__(
+        self,
+        maximum_attempts: int = 5,
+        window_seconds: int = 900,
+        too_many_attempts_message: str = "Too many login attempts. Try again in 15 minutes.",
+    ):
         self.maximum_attempts = maximum_attempts
         self.window_seconds = window_seconds
+        self.too_many_attempts_message = too_many_attempts_message
         self._attempts: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
@@ -181,11 +191,14 @@ class LoginRateLimiter:
             if len(attempts) >= self.maximum_attempts:
                 raise HTTPException(
                     status_code=429,
-                    detail="Too many login attempts. Try again in 15 minutes.",
+                    detail=self.too_many_attempts_message,
                     headers={"Retry-After": str(self.window_seconds)},
                 )
 
     def record_failure(self, client_key: str) -> None:
+        self.record_attempt(client_key)
+
+    def record_attempt(self, client_key: str) -> None:
         now = time.monotonic()
         with self._lock:
             self._prune(now)
@@ -215,3 +228,7 @@ class LoginRateLimiter:
 
 
 login_rate_limiter = LoginRateLimiter()
+registration_rate_limiter = LoginRateLimiter(
+    maximum_attempts=3,
+    too_many_attempts_message="Too many registration attempts. Try again in 15 minutes.",
+)

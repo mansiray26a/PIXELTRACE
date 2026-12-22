@@ -1,6 +1,6 @@
 import { NavLink } from "react-router-dom";
 import {
-  Archive, Clock3, FileText, Fingerprint, Info, LayoutDashboard, LogOut, ShieldCheck, UploadCloud,
+  Archive, Clock3, FileText, Fingerprint, Info, LayoutDashboard, LogOut, ShieldCheck, UploadCloud, UserRoundCheck,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
@@ -13,6 +13,7 @@ const links = [
   { to: "/library", label: "Evidence Library", icon: Archive },
   { to: "/reports", label: "Reports", icon: FileText },
   { to: "/about", label: "About", icon: Info },
+  { to: "/access-requests", label: "Account Requests", icon: UserRoundCheck, adminOnly: true },
 ];
 
 export default function AppLayout({ children }) {
@@ -27,8 +28,8 @@ export default function AppLayout({ children }) {
           <span><strong>PIXELTRACE</strong><small>FORENSIC IMAGING</small></span>
         </NavLink>
         <nav>
-          {links.map(({ to, label, icon: Icon }) => (
-            <NavLink key={to} to={to} className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
+          {links.filter(({ adminOnly }) => !adminOnly || user?.role === "admin").map(({ to, label, icon: Icon }) => (
+            <NavLink key={to} to={to} title={label} className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
               <Icon size={18} /><span>{label}</span>
             </NavLink>
           ))}

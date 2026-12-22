@@ -68,6 +68,9 @@ Open `http://localhost:5173`. Configure the frontend API address with `VITE_API_
 ## API endpoints
 - `GET /api/health`
 - `POST /api/auth/login` — body `{"username": "...", "password": "..."}`; returns a short-lived bearer token
+- `POST /api/auth/register` — creates a pending analyst account; usernames must be 3–64 letters, digits, periods, underscores, or hyphens, and passwords must contain at least 12 characters
+- `GET /api/auth/registrations/pending` — administrator-only list of registration requests
+- `POST /api/auth/registrations/{account_id}/approve` — administrator-only activation as an analyst
 - `GET /api/dashboard`
 - `GET /api/dashboard/statistics?analysis_scope=latest|all&start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` — returns `current_workspace` and `overall`; scope/date filters affect current pair counts, not active file totals or lifetime totals
 - `POST /api/dashboard/activity/archive-selected` — body `{"audit_ids": [1, 2]}`; hides selected dashboard activity entries
@@ -101,11 +104,11 @@ npm run build
 ```
 
 ## Configuration
-Backend settings are read from `backend\.env`: `DATABASE_URL`, `UPLOAD_DIR`, `MAX_UPLOAD_SIZE_MB`, `PHASH_SIZE`, `NEAR_DUPLICATE_THRESHOLD`, and `CORS_ORIGINS`. Frontend uses `VITE_API_URL`. See the separate example files in each application folder.
+Backend settings are read from `backend\.env`: `DATABASE_URL`, `UPLOAD_DIR`, `MAX_UPLOAD_SIZE_MB` (per file), `MAX_UPLOAD_FILES` (per batch), `MAX_UPLOAD_BATCH_SIZE_MB` (aggregate batch size), `PHASH_SIZE`, `NEAR_DUPLICATE_THRESHOLD`, `CORS_ORIGINS`, and the `AUTH_*` credentials and token settings. Frontend uses `VITE_API_URL`. See the separate example files in each application folder.
 
 PIXELTRACE stores timestamps in UTC and returns API timestamps with an explicit UTC offset. The dashboard, evidence library, and PDF reports display them in the fixed `Asia/Kolkata` timezone (IST), independent of the computer's local timezone.
 
-All API routes except `/api/health` and `/api/auth/login` require `Authorization: Bearer <token>`. Tokens expire after `AUTH_TOKEN_TTL_MINUTES` (5–1440; default 60); failed logins are limited to five attempts per client address in a 15-minute window. Configure an administrator account before starting the application. Only administrators can permanently delete evidence payloads, delete history or analysis sessions, or archive dashboard activity; analyst actions are read/review and analysis operations. Credentials and signing keys are read from `backend\.env` and must never be committed. Use HTTPS if the API is reachable beyond localhost.
+All API routes except `/api/health`, `/api/auth/login`, and `/api/auth/register` require `Authorization: Bearer <token>`; pending-request listing and approval require an administrator token. Tokens expire after `AUTH_TOKEN_TTL_MINUTES` (5–1440; default 60); failed logins and registration requests are rate-limited per client address. Configure an administrator account before starting the application. Public registrations remain pending until an administrator activates them, and all registered accounts receive analyst permissions only. Passwords are stored as salted PBKDF2 hashes. The Forgot Password page directs users to their workspace administrator; this installation does not send reset emails. Only administrators can permanently delete evidence payloads, delete history or analysis sessions, or archive dashboard activity; analyst actions are read/review and analysis operations. Credentials and signing keys are read from `backend\.env` and must never be committed. Use HTTPS if the API is reachable beyond localhost.
 
 History deletion is a soft deletion of history records. It preserves original evidence files, hashes, analysis results, and audit entries. Permanent payload deletion is a separate Evidence Library action; it preserves evidence metadata and hashes as tombstones and writes protected lifecycle and audit records. Missing or hash-mismatched payloads are flagged and excluded from current workspace counts rather than silently removed from the database.
 

@@ -3,13 +3,16 @@ import { Route, Routes } from "react-router-dom";
 import RequireAuth from "./layouts/RequireAuth";
 
 const AboutPage = lazy(() => import("./pages/AboutPage"));
+const AccessRequestsPage = lazy(() => import("./pages/AccessRequestsPage"));
 const AnalysisPage = lazy(() => import("./pages/AnalysisPage"));
 const ComparisonPage = lazy(() => import("./pages/ComparisonPage"));
 const DashboardPage = lazy(() => import("./pages/DashboardPage"));
 const EvidenceLibraryPage = lazy(() => import("./pages/EvidenceLibraryPage"));
+const ForgotPasswordPage = lazy(() => import("./pages/ForgotPasswordPage"));
 const HistoryPage = lazy(() => import("./pages/HistoryPage"));
 const LandingPage = lazy(() => import("./pages/LandingPage"));
 const LoginPage = lazy(() => import("./pages/LoginPage"));
+const RegisterPage = lazy(() => import("./pages/RegisterPage"));
 const ReportsPage = lazy(() => import("./pages/ReportsPage"));
 const UploadPage = lazy(() => import("./pages/UploadPage"));
 
@@ -19,6 +22,9 @@ export default function App() {
       <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/register" element={<RegisterPage />} />
+        <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+        <Route path="/access-requests" element={<RequireAuth adminOnly><AccessRequestsPage /></RequireAuth>} />
         <Route path="/dashboard" element={<RequireAuth><DashboardPage /></RequireAuth>} />
         <Route path="/upload" element={<RequireAuth><UploadPage /></RequireAuth>} />
         <Route path="/analysis" element={<RequireAuth><AnalysisPage /></RequireAuth>} />

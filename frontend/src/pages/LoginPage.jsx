@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { Fingerprint, ShieldCheck } from "lucide-react";
+import { Eye, EyeOff, ShieldCheck } from "lucide-react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
+import AuthBrand from "../components/AuthBrand";
 import { useAuth } from "../context/AuthContext";
 
 export default function LoginPage() {
@@ -9,6 +10,7 @@ export default function LoginPage() {
   const location = useLocation();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -30,11 +32,8 @@ export default function LoginPage() {
 
   return (
     <main className="login-page">
+      <AuthBrand />
       <section className="login-card">
-        <Link to="/" className="brand login-brand">
-          <span className="brand-mark"><Fingerprint size={22} /></span>
-          <span><strong>PIXELTRACE</strong><small>FORENSIC IMAGING</small></span>
-        </Link>
         <div className="login-heading">
           <span className="eyebrow"><ShieldCheck size={15} /> SECURE INVESTIGATOR ACCESS</span>
           <h1>Sign in</h1>
@@ -52,21 +51,37 @@ export default function LoginPage() {
             maxLength={255}
             disabled={busy}
           />
-          <label htmlFor="login-password">Password</label>
-          <input
-            id="login-password"
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={event => setPassword(event.target.value)}
-            required
-            maxLength={1024}
-            disabled={busy}
-          />
+          <div className="login-password-label-row">
+            <label htmlFor="login-password">Password</label>
+            <Link to="/forgot-password">Forgot password?</Link>
+          </div>
+          <div className="login-password-field">
+            <input
+              id="login-password"
+              type={showPassword ? "text" : "password"}
+              autoComplete="current-password"
+              value={password}
+              onChange={event => setPassword(event.target.value)}
+              required
+              maxLength={1024}
+              disabled={busy}
+            />
+            <button
+              className="password-visibility-toggle"
+              type="button"
+              aria-label={showPassword ? "Hide password" : "Show password"}
+              aria-pressed={showPassword}
+              onClick={() => setShowPassword(visible => !visible)}
+              disabled={busy}
+            >
+              {showPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+            </button>
+          </div>
           <button className="button primary full" type="submit" disabled={busy}>
             {busy ? "Authenticating..." : "Sign in"}
           </button>
         </form>
+        <p className="auth-switch-prompt">New to PIXELTRACE? <Link to="/register">Register now</Link></p>
         <p className="login-security-note">Access tokens expire automatically. Use HTTPS whenever the API is not confined to localhost.</p>
       </section>
     </main>
