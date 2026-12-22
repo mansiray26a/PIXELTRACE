@@ -13,6 +13,7 @@ class EvidenceOut(BaseModel):
     width: int | None
     height: int | None
     exif_json: str | None
+    encoding_json: str | None = None
     created_at: datetime
     phash: str | None = None
 

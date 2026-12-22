@@ -9,6 +9,7 @@ import { formatTimestamp } from "../utils/dateTime";
 export default function DashboardPage() {
   const [summary, setSummary] = useState(null);
   const [analysisSessions, setAnalysisSessions] = useState([]);
+  const [selectedCurrentAnalysisId, setSelectedCurrentAnalysisId] = useState("");
   const [selectedAnalysisIds, setSelectedAnalysisIds] = useState(new Set());
   const [statistics, setStatistics] = useState(null);
   const [error, setError] = useState("");
@@ -45,13 +46,19 @@ export default function DashboardPage() {
     }
   };
 
-  const refreshStatistics = async (filters = { analysisScope, startDate, endDate }) => {
+  const refreshStatistics = async (filters = {
+    analysisScope,
+    startDate,
+    endDate,
+    analysisId: selectedCurrentAnalysisId,
+  }) => {
     const requestId = ++statisticsRequestId.current;
     setStatisticsLoading(true);
     setStatisticsError("");
     const params = { analysis_scope: filters.analysisScope };
     if (filters.startDate) params.start_date = filters.startDate;
     if (filters.endDate) params.end_date = filters.endDate;
+    if (filters.analysisId) params.analysis_id = filters.analysisId;
     try {
       const { data } = await api.get("/api/dashboard/statistics", { params });
       if (requestId === statisticsRequestId.current) setStatistics(data);
@@ -74,15 +81,20 @@ export default function DashboardPage() {
       setAnalysisSessionsError(false);
       setAnalysisNotice(current => current?.type === "error" ? null : current);
       const sessionIds = new Set(data.map(session => session.id));
+      setSelectedCurrentAnalysisId(current => (
+        sessionIds.has(Number(current))
+          ? current
+          : data[0] ? String(data[0].id) : ""
+      ));
       setSelectedAnalysisIds(current => new Set([...current].filter(id => sessionIds.has(id))));
-      return true;
+      return data;
     } catch (requestError) {
       setAnalysisSessionsError(true);
       setAnalysisNotice({
         type: "error",
         message: requestError.response?.data?.detail || "Could not load analysis sessions.",
       });
-      return false;
+      return null;
     } finally {
       setManagementLoading(false);
       setAnalysisSessionsLoaded(true);
@@ -113,7 +125,7 @@ export default function DashboardPage() {
       window.clearInterval(interval);
       statisticsRequestId.current += 1;
     };
-  }, [analysisScope, startDate, endDate]);
+  }, [analysisScope, startDate, endDate, selectedCurrentAnalysisId]);
 
   const runAnalysis = async () => {
     if (summary && summary.total_files === 0) {
@@ -123,8 +135,18 @@ export default function DashboardPage() {
     setRunning(true);
     setError("");
     try {
-      await api.post("/api/analysis/run", {});
-      await Promise.all([refresh(), refreshStatistics(), refreshAnalysisSessions()]);
+      const { data: completedAnalysis } = await api.post("/api/analysis/run", {});
+      setSelectedCurrentAnalysisId(String(completedAnalysis.id));
+      await Promise.all([
+        refresh(),
+        refreshStatistics({
+          analysisScope,
+          startDate,
+          endDate,
+          analysisId: completedAnalysis.id,
+        }),
+        refreshAnalysisSessions(),
+      ]);
     } catch (requestError) {
       setError(requestError.response?.data?.detail || "Analysis failed.");
     } finally {
@@ -203,11 +225,19 @@ export default function DashboardPage() {
           : await api.delete(`/api/analysis/${analysisDeleteDialog.analysisId}`);
       setAnalysisDeleteDialog(null);
       setSelectedAnalysisIds(new Set());
-      const [activityRefreshed, statisticsRefreshed, sessionsRefreshed] = await Promise.all([
+      const [activityRefreshed, refreshedSessions] = await Promise.all([
         refresh(),
-        refreshStatistics(),
         refreshAnalysisSessions(),
       ]);
+      const nextAnalysisId = refreshedSessions?.[0]?.id || "";
+      setSelectedCurrentAnalysisId(String(nextAnalysisId));
+      const statisticsRefreshed = await refreshStatistics({
+        analysisScope,
+        startDate,
+        endDate,
+        analysisId: nextAnalysisId,
+      });
+      const sessionsRefreshed = Boolean(refreshedSessions);
       const refreshed = activityRefreshed && statisticsRefreshed && sessionsRefreshed;
       setAnalysisNotice({
         type: refreshed ? "success" : "error",
@@ -239,7 +269,12 @@ export default function DashboardPage() {
     setAnalysisScope("latest");
     setStartDate("");
     setEndDate("");
-    if (alreadyReset) refreshStatistics({ analysisScope: "latest", startDate: "", endDate: "" });
+    if (alreadyReset) refreshStatistics({
+      analysisScope: "latest",
+      startDate: "",
+      endDate: "",
+      analysisId: selectedCurrentAnalysisId,
+    });
   };
 
   return (
@@ -270,20 +305,38 @@ export default function DashboardPage() {
       </section>
       <section className="statistics-section current-analysis-statistics">
         <header className="statistics-section-header">
-          <div><h2>Current Analysis Statistics</h2><p>Values below describe the latest analysis session, not all uploaded files.</p></div>
-          <span className={`badge analysis-${currentAnalysis?.status || (statisticsError ? "unavailable" : "not_started")}`}>
-            {statisticsLoading && !currentAnalysis
-              ? "Loading..."
-              : statisticsError
-                ? "Unavailable"
-                : currentAnalysis?.status === "not_started"
-                  ? "Analysis Not Started"
-                  : (currentAnalysis?.status || "Analysis Not Started").replaceAll("_", " ")}
-          </span>
+          <div><h2>Current Analysis Statistics</h2><p>Values below describe the selected session (latest by default), not all uploaded files.</p></div>
+          <div className="current-analysis-controls">
+            <label className="current-analysis-session-selector">
+              <span>Analysis session</span>
+              <select
+                value={selectedCurrentAnalysisId}
+                disabled={!analysisSessions.length || statisticsLoading}
+                onChange={event => setSelectedCurrentAnalysisId(event.target.value)}
+              >
+                {analysisSessions.length ? analysisSessions.map((session, index) => (
+                  <option key={session.id} value={session.id}>
+                    Analysis #{session.id}{index === 0 ? " · Latest" : ""}
+                  </option>
+                )) : <option value="">No analysis sessions</option>}
+              </select>
+            </label>
+            <span className={`badge analysis-${currentAnalysis?.status || (statisticsError ? "unavailable" : "not_started")}`}>
+              {statisticsLoading && !currentAnalysis
+                ? "Loading..."
+                : statisticsError
+                  ? "Unavailable"
+                  : currentAnalysis?.status === "not_started"
+                    ? "Analysis Not Started"
+                    : (currentAnalysis?.status || "Analysis Not Started").replaceAll("_", " ")}
+            </span>
+          </div>
         </header>
         <div className="stat-grid">
           {[
-            ["Images Included in Latest Analysis", currentAnalysis?.images_included],
+            [currentAnalysis?.analysis_id === analysisSessions[0]?.id
+              ? "Images Included in Latest Analysis"
+              : "Images Included in Selected Analysis", currentAnalysis?.images_included],
             ["Exact Duplicate Pairs", currentAnalysis?.exact_duplicate_pairs],
             ["Potential Near-Duplicate Pairs", currentAnalysis?.potential_near_duplicate_pairs],
             ["Unique Images Analysed", currentAnalysis?.unique_images_analysed],

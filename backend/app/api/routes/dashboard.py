@@ -45,6 +45,7 @@ def visible_activity_query(db: Session):
 @router.get("/statistics")
 def dashboard_statistics(
     analysis_scope: Literal["latest", "all"] = Query(default="latest"),
+    analysis_id: int | None = Query(default=None, gt=0),
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
     db: Session = Depends(get_db),
@@ -141,10 +142,14 @@ def dashboard_statistics(
     evidence_history_complete = pair_history_complete and incomplete_run_count == 0
     latest_analysis_id = sessions[0].id if sessions else None
     latest_analysis = (
-        db.query(AnalysisSession)
+        db.get(AnalysisSession, analysis_id)
+        if analysis_id is not None
+        else db.query(AnalysisSession)
         .order_by(AnalysisSession.created_at.desc(), AnalysisSession.id.desc())
         .first()
     )
+    if analysis_id is not None and latest_analysis is None:
+        raise HTTPException(404, "Selected analysis session was not found")
     if latest_analysis:
         analysis_history = db.get(AnalysisHistoryRecord, latest_analysis.id)
         analyzed_evidence_ids = [

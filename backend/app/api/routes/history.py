@@ -6,6 +6,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.database.db import get_db
+from app.core.security import Actor, require_admin
 from app.models.models import AnalysisSession, AuditLog, EvidenceFile, HistoryEntry, SimilarityResult
 from app.services.evidence_lifecycle import synchronize_evidence_storage
 from app.utils.timezone import as_utc
@@ -113,7 +114,11 @@ def list_history(
 
 
 @router.delete("/selected")
-def delete_selected_history(payload: DeleteSelectedRequest, db: Session = Depends(get_db)):
+def delete_selected_history(
+    payload: DeleteSelectedRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
     synchronize_evidence_storage(db)
     entry_ids = set(payload.entry_ids)
     entries = (
@@ -131,14 +136,20 @@ def delete_selected_history(payload: DeleteSelectedRequest, db: Session = Depend
         entry.deleted_at = deleted_at
     db.add(AuditLog(
         action="history_entries_deleted",
-        details=f"Deleted history entries {sorted(entry_ids)}; original evidence files were retained",
+        details=(
+            f"Deleted history entries {sorted(entry_ids)}; original evidence files were retained; "
+            f"administrator={actor.username}"
+        ),
     ))
     db.commit()
     return {"deleted": len(entries), "evidence_files_deleted": 0}
 
 
 @router.delete("")
-def clear_history(db: Session = Depends(get_db)):
+def clear_history(
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
     synchronize_evidence_storage(db)
     entries = (
         db.query(HistoryEntry)
@@ -154,7 +165,10 @@ def clear_history(db: Session = Depends(get_db)):
         entry.deleted_at = deleted_at
     db.add(AuditLog(
         action="history_cleared",
-        details=f"Cleared {len(entries)} history entries; original evidence files were retained",
+        details=(
+            f"Cleared {len(entries)} history entries; original evidence files were retained; "
+            f"administrator={actor.username}"
+        ),
     ))
     db.commit()
     return {"deleted": len(entries), "evidence_files_deleted": 0}

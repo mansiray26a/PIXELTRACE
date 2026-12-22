@@ -6,6 +6,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database.db import get_db
+from app.core.security import Actor, require_admin
 from app.forensic.clustering import cluster_pairwise_matches
 from app.forensic.perceptual_engine import generate_phash
 from app.models.models import (
@@ -29,7 +30,12 @@ class DeleteSelectedAnalysesRequest(BaseModel):
     analysis_ids: list[int] = Field(min_length=1)
 
 
-def _delete_analysis_sessions(db: Session, analysis_ids: list[int], action: str) -> dict:
+def _delete_analysis_sessions(
+    db: Session,
+    analysis_ids: list[int],
+    action: str,
+    actor: Actor,
+) -> dict:
     ids = sorted(set(analysis_ids))
     sessions = db.query(AnalysisSession).filter(AnalysisSession.id.in_(ids)).all()
     if len(sessions) != len(ids):
@@ -52,7 +58,8 @@ def _delete_analysis_sessions(db: Session, analysis_ids: list[int], action: str)
         action=action,
         details=(
             f"Deleted analysis sessions {ids} and {deleted_results} result(s); "
-            "original evidence, SHA-256 records, and existing audit logs were retained"
+            "original evidence, SHA-256 records, and existing audit logs were retained; "
+            f"administrator={actor.username}"
         ),
     ))
     db.commit()
@@ -202,12 +209,18 @@ def run_analysis(payload: AnalysisRequest, db: Session = Depends(get_db)):
 def delete_selected_analysis_sessions(
     payload: DeleteSelectedAnalysesRequest,
     db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
 ):
-    return _delete_analysis_sessions(db, payload.analysis_ids, "analysis_sessions_deleted")
+    return _delete_analysis_sessions(
+        db, payload.analysis_ids, "analysis_sessions_deleted", actor
+    )
 
 
 @router.delete("/previous")
-def delete_previous_analysis_sessions(db: Session = Depends(get_db)):
+def delete_previous_analysis_sessions(
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
     latest = (
         db.query(AnalysisSession)
         .order_by(AnalysisSession.created_at.desc(), AnalysisSession.id.desc())
@@ -220,18 +233,28 @@ def delete_previous_analysis_sessions(db: Session = Depends(get_db)):
         db,
         [session_id for (session_id,) in previous.all()],
         "previous_analysis_sessions_cleared",
+        actor,
     )
 
 
 @router.delete("")
-def delete_all_analysis_sessions(db: Session = Depends(get_db)):
+def delete_all_analysis_sessions(
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
     ids = [session_id for (session_id,) in db.query(AnalysisSession.id).all()]
-    return _delete_analysis_sessions(db, ids, "all_analysis_sessions_cleared")
+    return _delete_analysis_sessions(db, ids, "all_analysis_sessions_cleared", actor)
 
 
 @router.delete("/{analysis_id}")
-def delete_analysis_session(analysis_id: int, db: Session = Depends(get_db)):
-    return _delete_analysis_sessions(db, [analysis_id], "analysis_session_deleted")
+def delete_analysis_session(
+    analysis_id: int,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    return _delete_analysis_sessions(
+        db, [analysis_id], "analysis_session_deleted", actor
+    )
 
 
 @router.get("/{analysis_id}")

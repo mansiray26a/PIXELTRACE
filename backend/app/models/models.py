@@ -23,6 +23,7 @@ class EvidenceFile(Base):
     width: Mapped[int | None] = mapped_column(Integer, nullable=True)
     height: Mapped[int | None] = mapped_column(Integer, nullable=True)
     exif_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    encoding_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     storage_status: Mapped[str] = mapped_column(String(24), default="active", index=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

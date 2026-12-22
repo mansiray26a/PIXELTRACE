@@ -235,7 +235,7 @@ export default function AnalysisPage() {
           </section>
         </>}
 
-        <OriginalCopyAnalysis files={files} />
+        <OriginalCopyAnalysis files={files} analysis={analysis} results={analysis?.results || []} />
 
         <section className="panel analysis-history-panel">
           <div className="analysis-section-heading">

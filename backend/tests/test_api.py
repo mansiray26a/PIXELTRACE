@@ -86,7 +86,21 @@ def test_health_cors_multi_upload_analysis_and_report(client):
     assert len(listing.json()) == 3
     assert listing.json()[0]["phash"]
     assert listing.json()[0]["created_at"].endswith("+00:00")
+    assert listing.json()[0]["encoding_json"]
     assert client.get(f"/api/files/{listing.json()[0]['id']}/image").status_code == 200
+    files = listing.json()
+    first_identical, second_identical = next(
+        (first, second)
+        for index, first in enumerate(files)
+        for second in files[index + 1:]
+        if first["sha256"] == second["sha256"]
+    )
+    identical_pair = client.get(
+        f"/api/provenance/compare/{first_identical['id']}/{second_identical['id']}"
+    ).json()
+    assert identical_pair["conclusion"]["automated"]["classification"] == "exact_duplicate"
+    assert identical_pair["conclusion"]["automated"]["candidate_original_evidence_id"] is None
+    assert "byte identity" in identical_pair["conclusion"]["automated"]["confidence"]["explanation"]
     initial_history = client.get("/api/history")
     assert initial_history.status_code == 200
     assert initial_history.json()["total"] == 3
@@ -359,6 +373,16 @@ def test_current_and_lifetime_statistics_survive_permanent_evidence_and_analysis
     assert stats["current_workspace"]["current_uploaded_files"] == 7
     assert stats["current_workspace"]["current_unique_image_contents"] == 1
     assert stats["overall"]["total_files_ever_uploaded"] == 7
+    assert stats["current_analysis"] == {
+        "analysis_id": None,
+        "images_included": 0,
+        "exact_duplicate_pairs": 0,
+        "potential_near_duplicate_pairs": 0,
+        "unique_images_analysed": 0,
+        "unique_images_complete": True,
+        "analysis_datetime": None,
+        "status": "not_started",
+    }
 
     evidence_ids = [item["id"] for item in client.get("/api/files").json()]
     missing_confirmation = client.request(
@@ -412,6 +436,11 @@ def test_current_and_lifetime_statistics_survive_permanent_evidence_and_analysis
     assert analysis.json()["exact_duplicate_count"] == 3
     stats = client.get("/api/dashboard/statistics").json()
     assert stats["current_workspace"]["current_exact_duplicate_pairs"] == 3
+    assert stats["current_analysis"]["images_included"] == 3
+    assert stats["current_analysis"]["unique_images_analysed"] == 1
+    assert stats["current_analysis"]["exact_duplicate_pairs"] == 3
+    assert stats["current_analysis"]["status"] == "completed"
+    assert stats["current_analysis"]["analysis_datetime"] is not None
     assert stats["overall"]["total_analyses_performed"] == 1
     assert stats["overall"]["total_exact_duplicate_pairs_detected"] == 3
     assert stats["overall"]["total_unique_evidence_records_processed"] == 3
@@ -421,6 +450,9 @@ def test_current_and_lifetime_statistics_survive_permanent_evidence_and_analysis
     stats_after_analysis_delete = client.get("/api/dashboard/statistics").json()
     assert stats_after_analysis_delete["current_workspace"]["current_uploaded_files"] == 3
     assert stats_after_analysis_delete["current_workspace"]["current_exact_duplicate_pairs"] == 0
+    assert stats_after_analysis_delete["current_analysis"]["status"] == "not_started"
+    assert stats_after_analysis_delete["current_analysis"]["images_included"] == 0
+    assert stats_after_analysis_delete["current_analysis"]["unique_images_analysed"] == 0
     assert stats_after_analysis_delete["overall"]["total_analyses_performed"] == 1
     assert stats_after_analysis_delete["overall"]["total_exact_duplicate_pairs_detected"] == 3
     assert stats_after_analysis_delete["overall"]["total_unique_evidence_records_processed"] == 3
@@ -509,6 +541,16 @@ def test_lifetime_pair_totals_deduplicate_repeated_analysis_sessions(client):
     assert stats["overall"]["total_analyses_performed"] == 2
     assert stats["overall"]["total_exact_duplicate_pairs_detected"] == 1
     assert stats["overall"]["total_unique_evidence_records_processed"] == 2
+    selected_stats = client.get(
+        "/api/dashboard/statistics",
+        params={"analysis_id": first.json()["id"]},
+    ).json()
+    assert selected_stats["current_analysis"]["analysis_id"] == first.json()["id"]
+    assert selected_stats["current_analysis"]["images_included"] == 2
+    assert client.get(
+        "/api/dashboard/statistics",
+        params={"analysis_id": 9999},
+    ).status_code == 404
 
 
 def test_original_vs_copy_assessment_requires_and_records_documented_source(client):
@@ -527,7 +569,12 @@ def test_original_vs_copy_assessment_requires_and_records_documented_source(clie
     assert comparison.status_code == 200
     assert comparison.json()["findings"]["sha256_identical"] is False
     assert comparison.json()["findings"]["phash_hamming_distance"] == 0
+    assert comparison.json()["findings"]["phash_similarity_percent"] == 100.0
+    assert comparison.json()["conclusion"]["automated"]["classification"] == "insufficient_evidence"
     assert comparison.json()["images"][0]["source_filesystem_timestamp"] is None
+    assert comparison.json()["images"][0]["stored_payload_timestamp_status"] == "available"
+    assert comparison.json()["images"][0]["stored_payload_timestamps"]["modification"] is not None
+    assert "server-side stored copy" in comparison.json()["images"][0]["stored_payload_timestamp_warning"]
 
     assessment_payload = {
         "evidence_a_id": first_id,
@@ -552,6 +599,16 @@ def test_original_vs_copy_assessment_requires_and_records_documented_source(clie
     reverse_comparison = client.get(f"/api/provenance/compare/{second_id}/{first_id}")
     assert reverse_comparison.status_code == 200
     assert len(reverse_comparison.json()["assessments"]) == 1
+    source_image = next(
+        image for image in reverse_comparison.json()["images"]
+        if image["id"] == first_id
+    )
+    assert source_image["provenance"][0]["trusted_source_reference"] == "Archive record AR-42"
+    final_conclusion = reverse_comparison.json()["conclusion"]
+    assert final_conclusion["investigator"]["classification"] == "likely_original_source"
+    assert final_conclusion["investigator"]["candidate_original_evidence_id"] == first_id
+    assert final_conclusion["investigator"]["candidate_copy_evidence_id"] is None
+    assert not str(final_conclusion["investigator"]["confidence"]).endswith("%")
     assert client.get("/api/files").json()[0]["sha256"] == files[0]["sha256"]
     with main_module.SessionLocal() as db:
         assert db.query(AuditLog).filter(

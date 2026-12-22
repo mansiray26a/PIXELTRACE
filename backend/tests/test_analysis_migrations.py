@@ -54,6 +54,6 @@ def test_migration_adds_evidence_lifecycle_columns_to_existing_database():
         state = connection.execute(text(
             "SELECT storage_status, deleted_at FROM evidence_files WHERE id = 1"
         )).one()
-    assert {"storage_status", "deleted_at"}.issubset(columns)
+    assert {"storage_status", "deleted_at", "encoding_json"}.issubset(columns)
     assert tuple(state) == ("active", None)
     engine.dispose()

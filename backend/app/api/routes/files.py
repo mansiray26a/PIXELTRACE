@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.security import Actor, require_admin
 from app.database.db import get_db
 from app.forensic.perceptual_engine import generate_phash
 from app.forensic.sha256_engine import calculate_sha256
@@ -82,6 +83,7 @@ async def upload_files(files: list[UploadFile] = File(...), db: Session = Depend
                 width=metadata["width"],
                 height=metadata["height"],
                 exif_json=metadata["exif_json"],
+                encoding_json=metadata["encoding_json"],
             )
             db.add(evidence)
             db.flush()
@@ -144,6 +146,7 @@ def list_files(
             "width": item.width,
             "height": item.height,
             "exif_json": item.exif_json,
+            "encoding_json": item.encoding_json,
             "created_at": as_utc(item.created_at),
             "storage_status": item.storage_status,
             "deleted_at": as_utc(item.deleted_at),
@@ -157,6 +160,7 @@ def list_files(
 def permanently_delete_evidence(
     payload: PermanentDeleteRequest,
     db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
 ):
     if not payload.confirm_permanent_deletion:
         raise HTTPException(400, "Explicit permanent-deletion confirmation is required")
@@ -187,7 +191,10 @@ def permanently_delete_evidence(
             item.storage_status = "inconsistent"
             db.add(AuditLog(
                 action="evidence_storage_inconsistent",
-                details=f"Evidence {item.id} payload path is outside the configured upload directory",
+                details=(
+                    f"Evidence {item.id} payload path is outside the configured upload directory; "
+                    f"administrator={actor.username}"
+                ),
             ))
             db.commit()
             raise HTTPException(409, f"Evidence {item.id} has an unsafe stored path") from exc
@@ -195,7 +202,10 @@ def permanently_delete_evidence(
             item.storage_status = "inconsistent"
             db.add(AuditLog(
                 action="evidence_storage_missing",
-                details=f"Evidence {item.id} payload disappeared before permanent deletion; metadata and hashes were retained",
+                details=(
+                    f"Evidence {item.id} payload disappeared before permanent deletion; "
+                    f"metadata and hashes were retained; administrator={actor.username}"
+                ),
             ))
             db.commit()
             raise HTTPException(409, f"Evidence {item.id} payload is missing")
@@ -207,7 +217,10 @@ def permanently_delete_evidence(
             item.storage_status = "inconsistent"
             db.add(AuditLog(
                 action="evidence_storage_hash_mismatch",
-                details=f"Evidence {item.id} payload did not match its retained SHA-256; deletion was refused",
+                details=(
+                    f"Evidence {item.id} payload did not match its retained SHA-256; "
+                    f"deletion was refused; administrator={actor.username}"
+                ),
             ))
             db.commit()
             raise HTTPException(409, f"Evidence {item.id} payload does not match its recorded SHA-256")
@@ -217,7 +230,10 @@ def permanently_delete_evidence(
         item.storage_status = "deletion_pending"
     db.add(AuditLog(
         action="evidence_permanent_deletion_requested",
-        details=f"Explicitly confirmed permanent payload deletion requested for evidence {evidence_ids}",
+        details=(
+            f"Explicitly confirmed permanent payload deletion requested for evidence {evidence_ids}; "
+            f"administrator={actor.username}"
+        ),
     ))
     db.commit()
 
@@ -240,13 +256,19 @@ def permanently_delete_evidence(
             record_permanent_deletion(db, item)
             db.add(AuditLog(
                 action="evidence_permanently_deleted",
-                details=f"Evidence {item.id} payload was permanently deleted; metadata, SHA-256, pHash, and analysis history were retained",
+                details=(
+                    f"Evidence {item.id} payload was permanently deleted; metadata, SHA-256, pHash, "
+                    f"and analysis history were retained; administrator={actor.username}"
+                ),
             ))
         else:
             item.storage_status = "active" if paths[item.id].is_file() else "inconsistent"
             db.add(AuditLog(
                 action="evidence_permanent_deletion_failed",
-                details=f"Permanent payload deletion failed for evidence {item.id}; retained status is {item.storage_status}",
+                details=(
+                    f"Permanent payload deletion failed for evidence {item.id}; "
+                    f"retained status is {item.storage_status}; administrator={actor.username}"
+                ),
             ))
     db.commit()
 
@@ -296,6 +318,7 @@ def get_file(file_id: int, db: Session = Depends(get_db)):
         "width": item.width,
         "height": item.height,
         "exif_json": item.exif_json,
+        "encoding_json": item.encoding_json,
         "created_at": as_utc(item.created_at),
         "storage_status": item.storage_status,
         "deleted_at": as_utc(item.deleted_at),

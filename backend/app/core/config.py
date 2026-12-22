@@ -11,6 +11,12 @@ class Settings(BaseSettings):
     phash_size: int = Field(default=8, ge=2, le=32)
     near_duplicate_threshold: int = Field(default=10, ge=0)
     cors_origins: str = "http://localhost:5173"
+    auth_admin_username: str | None = None
+    auth_admin_password: str | None = None
+    auth_analyst_username: str | None = None
+    auth_analyst_password: str | None = None
+    auth_signing_key: str | None = None
+    auth_token_ttl_minutes: int = Field(default=60, ge=5, le=1440)
 
     model_config = SettingsConfigDict(
         env_file=".env",

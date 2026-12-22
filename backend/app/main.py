@@ -1,15 +1,17 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.analysis import router as analysis_router
+from app.api.routes.auth import router as auth_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.files import router as files_router
 from app.api.routes.history import router as history_router
 from app.api.routes.reports import router as reports_router
 from app.api.routes.provenance import router as provenance_router
 from app.core.config import settings
+from app.core.security import require_authenticated
 from app.database.db import Base, SessionLocal, engine
 from app.database.migrations import (
     migrate_analysis_session_total_images,
@@ -51,12 +53,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.include_router(files_router)
-app.include_router(analysis_router)
-app.include_router(reports_router)
-app.include_router(dashboard_router)
-app.include_router(history_router)
-app.include_router(provenance_router)
+app.include_router(auth_router)
+app.include_router(files_router, dependencies=[Depends(require_authenticated)])
+app.include_router(analysis_router, dependencies=[Depends(require_authenticated)])
+app.include_router(reports_router, dependencies=[Depends(require_authenticated)])
+app.include_router(dashboard_router, dependencies=[Depends(require_authenticated)])
+app.include_router(history_router, dependencies=[Depends(require_authenticated)])
+app.include_router(provenance_router, dependencies=[Depends(require_authenticated)])
 
 
 @app.get("/api/health")

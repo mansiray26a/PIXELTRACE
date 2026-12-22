@@ -41,3 +41,7 @@ def migrate_evidence_storage_state(engine: Engine) -> None:
             connection.execute(text(
                 "ALTER TABLE evidence_files ADD COLUMN deleted_at DATETIME"
             ))
+        if "encoding_json" not in columns:
+            connection.execute(text(
+                "ALTER TABLE evidence_files ADD COLUMN encoding_json TEXT"
+            ))
