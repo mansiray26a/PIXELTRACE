@@ -9,16 +9,17 @@ def archive_activity(
     db: Session,
     entries: list[AuditLog],
     action: str,
+    actor: str,
 ) -> AuditAdministrationRecord:
     target_ids = sorted(entry.id for entry in entries)
     administration_record = AuditAdministrationRecord(
         action=action,
-        actor="local_operator",
+        actor=actor,
         target_audit_ids_json=json.dumps(target_ids),
         target_count=len(target_ids),
         details=(
             f"Archived {len(target_ids)} audit activity item(s) from the dashboard feed. "
-            "Original audit records were retained."
+            f"Original audit records were retained; administrator={actor}."
         ),
     )
     db.add(administration_record)

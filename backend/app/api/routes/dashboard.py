@@ -9,6 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database.db import get_db
+from app.core.security import Actor, require_admin
 from app.models.models import (
     AnalysisEvidenceHistory,
     AnalysisHistoryRecord,
@@ -260,6 +261,7 @@ def dashboard_summary(db: Session = Depends(get_db)):
 def archive_selected_activity(
     payload: ArchiveSelectedActivityRequest,
     db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
 ):
     selected_ids = set(payload.audit_ids)
     visible_ids = {
@@ -268,7 +270,9 @@ def archive_selected_activity(
     if not selected_ids.issubset(visible_ids):
         raise HTTPException(404, "One or more selected activity entries are no longer visible")
     entries = db.query(AuditLog).filter(AuditLog.id.in_(selected_ids)).all()
-    record = archive_activity(db, entries, "archive_selected_activity")
+    record = archive_activity(
+        db, entries, "archive_selected_activity", actor.username
+    )
     return {
         "archived": record.target_count,
         "administrative_record_id": record.id,
@@ -277,9 +281,12 @@ def archive_selected_activity(
 
 
 @router.post("/activity/archive-visible")
-def archive_visible_activity(db: Session = Depends(get_db)):
+def archive_visible_activity(
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
     entries = visible_activity_query(db).all()
-    record = archive_activity(db, entries, "clear_visible_activity")
+    record = archive_activity(db, entries, "clear_visible_activity", actor.username)
     return {
         "archived": record.target_count,
         "administrative_record_id": record.id,
