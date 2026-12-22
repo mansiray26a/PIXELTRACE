@@ -40,11 +40,11 @@ Run commands from the project root in PowerShell.
 Copy-Item backend\.env.example backend\.env
 Copy-Item frontend\.env.example frontend\.env
 ```
-Before starting the API, set unique `AUTH_ADMIN_USERNAME` and `AUTH_ADMIN_PASSWORD` values in `backend\.env` (passwords must be at least 12 characters). Set `AUTH_SIGNING_KEY` to a random value of at least 32 characters, for example:
+Set `AUTH_SIGNING_KEY` in `backend\.env` to a unique random value of at least 32 characters (required for signed access tokens), for example:
 ```powershell
 python -c "import secrets; print(secrets.token_hex(32))"
 ```
-An optional analyst account can be configured with `AUTH_ANALYST_USERNAME` and `AUTH_ANALYST_PASSWORD`; analysts can review and run analyses but cannot delete evidence, histories, analyses, or archive dashboard activity. Keep real `.env` files, uploaded evidence, databases, and virtual environments out of Git.
+`AUTH_ADMIN_USERNAME` and `AUTH_ADMIN_PASSWORD` are optional; leave them blank for self-service analyst accounts. Admin credentials are needed only for administrator-only operations. `AUTH_ANALYST_USERNAME` and `AUTH_ANALYST_PASSWORD` are also optional. Keep real `.env` files, uploaded evidence, databases, and virtual environments out of Git.
 
 ### Start the backend
 ```powershell
@@ -68,7 +68,7 @@ Open `http://localhost:5173`. Configure the frontend API address with `VITE_API_
 ## API endpoints
 - `GET /api/health`
 - `POST /api/auth/login` — body `{"username": "...", "password": "..."}`; returns a short-lived bearer token
-- `POST /api/auth/register` — creates a pending analyst account; usernames must be 6–64 characters and passwords must contain at least 12 characters
+- `POST /api/auth/register` — creates an immediately active analyst account; usernames must be 6–64 characters and passwords must contain 6–128 characters
 - `GET /api/auth/registrations/pending` — administrator-only list of registration requests
 - `POST /api/auth/registrations/{account_id}/approve` — administrator-only activation as an analyst
 - `GET /api/dashboard`
@@ -108,7 +108,7 @@ Backend settings are read from `backend\.env`: `DATABASE_URL`, `UPLOAD_DIR`, `MA
 
 PIXELTRACE stores timestamps in UTC and returns API timestamps with an explicit UTC offset. The dashboard, evidence library, and PDF reports display them in the fixed `Asia/Kolkata` timezone (IST), independent of the computer's local timezone.
 
-All API routes except `/api/health`, `/api/auth/login`, and `/api/auth/register` require `Authorization: Bearer <token>`; pending-request listing and approval require an administrator token. Tokens expire after `AUTH_TOKEN_TTL_MINUTES` (5–1440; default 60); failed logins and registration requests are rate-limited per client address. Configure an administrator account before starting the application. Public registrations remain pending until an administrator activates them, and all registered accounts receive analyst permissions only. Passwords are stored as salted PBKDF2 hashes. The Forgot Password page directs users to their workspace administrator; this installation does not send reset emails. Only administrators can permanently delete evidence payloads, delete history or analysis sessions, or archive dashboard activity; analyst actions are read/review and analysis operations. Credentials and signing keys are read from `backend\.env` and must never be committed. Use HTTPS if the API is reachable beyond localhost.
+All API routes except `/api/health`, `/api/auth/login`, and `/api/auth/register` require `Authorization: Bearer <token>`; pending-request listing and approval require an administrator token. Tokens expire after `AUTH_TOKEN_TTL_MINUTES` (5–1440; default 60); failed logins and registration requests are rate-limited per client address. Public registrations become active analyst accounts immediately; usernames and passwords must each be at least 6 characters. Passwords are stored as salted PBKDF2 hashes. Administrator credentials are optional for registration and analyst login, but administrator-only operations require a configured administrator account. The Forgot Password page directs users to their workspace administrator; this installation does not send reset emails. Only administrators can permanently delete evidence payloads, delete history or analysis sessions, or archive dashboard activity; analyst actions are read/review and analysis operations. Credentials and signing keys are read from `backend\.env` and must never be committed. Use HTTPS if the API is reachable beyond localhost.
 
 History deletion is a soft deletion of history records. It preserves original evidence files, hashes, analysis results, and audit entries. Permanent payload deletion is a separate Evidence Library action; it preserves evidence metadata and hashes as tombstones and writes protected lifecycle and audit records. Missing or hash-mismatched payloads are flagged and excluded from current workspace counts rather than silently removed from the database.
 

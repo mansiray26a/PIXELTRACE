@@ -11,7 +11,7 @@ from app.core.passwords import hash_password, verify_password
 from app.core.security import (
     Actor,
     authenticate,
-    ensure_authentication_configured,
+    ensure_signing_key_configured,
     issue_access_token,
     login_rate_limiter,
     registration_rate_limiter,
@@ -30,13 +30,13 @@ def _utc_iso(value: datetime) -> str:
 
 
 class LoginRequest(BaseModel):
-    username: str = Field(min_length=1, max_length=255)
-    password: str = Field(min_length=1, max_length=1024)
+    username: str = Field(min_length=6, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
 
 
 class RegistrationRequest(BaseModel):
     username: str = Field(min_length=6, max_length=64)
-    password: str = Field(min_length=12, max_length=128)
+    password: str = Field(min_length=6, max_length=128)
 
     @field_validator("username", mode="before")
     @classmethod
@@ -88,7 +88,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
 
 @router.post("/register", status_code=201)
 def register(payload: RegistrationRequest, request: Request, db: Session = Depends(get_db)):
-    ensure_authentication_configured()
+    ensure_signing_key_configured()
     client_key = request.client.host if request.client else "unknown"
     registration_rate_limiter.check_allowed(client_key)
     registration_rate_limiter.record_attempt(client_key)
@@ -109,12 +109,12 @@ def register(payload: RegistrationRequest, request: Request, db: Session = Depen
     account = UserAccount(
         username=payload.username,
         password_hash=hash_password(payload.password),
-        status="pending",
+        status="active",
     )
     db.add(account)
     db.add(AuditLog(
-        action="account_registration_requested",
-        details=f"Analyst account registration requested for {payload.username}; pending administrator approval.",
+        action="analyst_account_registered",
+        details=f"Analyst account {payload.username} registered and activated through self-service registration.",
     ))
     try:
         db.commit()
@@ -127,7 +127,7 @@ def register(payload: RegistrationRequest, request: Request, db: Session = Depen
 
     return {
         "status": account.status,
-        "message": "Registration submitted. An administrator must approve your account before you can sign in.",
+        "message": "Registration successful. You can now sign in.",
     }
 
 

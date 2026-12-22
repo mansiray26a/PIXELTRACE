@@ -41,32 +41,8 @@ def _secret() -> str:
     return secret
 
 
-def _credentials_configured() -> bool:
-    admin_ready = bool(
-        settings.auth_admin_username
-        and settings.auth_admin_password
-        and len(settings.auth_admin_password) >= 12
-    )
-    analyst_has_partial_config = bool(settings.auth_analyst_username) != bool(
-        settings.auth_analyst_password
-    )
-    analyst_ready = not analyst_has_partial_config and (
-        not settings.auth_analyst_username
-        or len(settings.auth_analyst_password or "") >= 12
-    )
-    return admin_ready and analyst_ready and len(_secret()) >= 32
-
-
-def ensure_authentication_configured() -> None:
-    if not _credentials_configured():
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "API authentication is unavailable. Set AUTH_ADMIN_USERNAME and "
-                "AUTH_ADMIN_PASSWORD (at least 12 characters) in backend/.env. "
-                "Set both optional analyst credentials or leave both blank."
-            ),
-        )
+def ensure_signing_key_configured() -> None:
+    _secret()
 
 
 def _credential_matches(
@@ -83,7 +59,7 @@ def _credential_matches(
 
 
 def authenticate(username: str, password: str) -> Actor | None:
-    ensure_authentication_configured()
+    ensure_signing_key_configured()
     if _credential_matches(
         username, password, settings.auth_admin_username, settings.auth_admin_password
     ):

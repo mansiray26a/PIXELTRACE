@@ -11,7 +11,7 @@ function errorMessage(error) {
     const messages = detail.map(item => item.msg).filter(Boolean);
     if (messages.length) return messages.join(". ");
   }
-  return "Could not submit registration. Check the backend connection and try again.";
+  return "Could not create the account. Check the backend connection and try again.";
 }
 
 export default function RegisterPage() {
@@ -51,15 +51,15 @@ export default function RegisterPage() {
       <AuthBrand />
       <section className="login-card">
         <div className="login-heading">
-          <span className="eyebrow"><ShieldCheck size={15} /> INVESTIGATOR ACCOUNT REQUEST</span>
+          <span className="eyebrow"><ShieldCheck size={15} /> ANALYST ACCOUNT REGISTRATION</span>
           <h1>Create an account</h1>
-          <p>Request analyst access to the PIXELTRACE evidence workspace.</p>
+          <p>Create an analyst account for the PIXELTRACE evidence workspace.</p>
         </div>
 
         {submitted ? (
           <div className="registration-success" role="status">
-            <strong>Request submitted</strong>
-            <p>An administrator must approve your analyst account before you can sign in.</p>
+            <strong>Account created</strong>
+            <p>Your analyst account is ready. You can sign in now.</p>
             <button className="button primary full" type="button" onClick={() => navigate("/login")}>Return to sign in</button>
           </div>
         ) : (
@@ -88,7 +88,7 @@ export default function RegisterPage() {
                   value={password}
                   onChange={event => setPassword(event.target.value)}
                   required
-                  minLength={12}
+                  minLength={6}
                   maxLength={128}
                   disabled={busy}
                 />
@@ -112,7 +112,7 @@ export default function RegisterPage() {
                   value={confirmPassword}
                   onChange={event => setConfirmPassword(event.target.value)}
                   required
-                  minLength={12}
+                  minLength={6}
                   maxLength={128}
                   disabled={busy}
                 />
@@ -127,9 +127,9 @@ export default function RegisterPage() {
                   {showConfirmation ? <EyeOff size={17} /> : <Eye size={17} />}
                 </button>
               </div>
-              <p className="registration-password-help">Use at least 12 characters. New accounts are analyst-only and require administrator approval.</p>
+              <p className="registration-password-help">Username and password must each be at least 6 characters. New accounts have analyst access and can sign in immediately.</p>
               <button className="button primary full" type="submit" disabled={busy}>
-                {busy ? "Submitting request..." : "Register"}
+                {busy ? "Creating account..." : "Register"}
               </button>
             </form>
           </>

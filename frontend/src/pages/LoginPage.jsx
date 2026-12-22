@@ -48,7 +48,8 @@ export default function LoginPage() {
             value={username}
             onChange={event => setUsername(event.target.value)}
             required
-            maxLength={255}
+            minLength={6}
+            maxLength={64}
             disabled={busy}
           />
           <div className="login-password-label-row">
@@ -63,7 +64,8 @@ export default function LoginPage() {
               value={password}
               onChange={event => setPassword(event.target.value)}
               required
-              maxLength={1024}
+              minLength={6}
+              maxLength={128}
               disabled={busy}
             />
             <button
