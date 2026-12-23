@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
@@ -21,6 +21,7 @@ from app.models.models import (
     AnalysisSession,
     AuditLog,
     EvidenceFile,
+    GeneratedReport,
     ImageHashRecord,
     SimilarityResult,
 )
@@ -50,6 +51,29 @@ class DeleteSelectedSimilarityResultsRequest(BaseModel):
 class DeleteSimilarityResultsRequest(BaseModel):
     classification: Literal["exact_duplicate", "potential_near_duplicate"] | None = None
     confirm_deletion: bool = False
+
+
+class DeleteSingleSimilarityResultRequest(BaseModel):
+    confirm_deletion: bool = False
+
+
+class DeleteClustersRequest(BaseModel):
+    clusters: list[list[int]] = Field(min_length=1, max_length=200)
+    confirm_deletion: bool = False
+
+
+class BulkReviewResultsRequest(BaseModel):
+    result_ids: list[int] = Field(min_length=1, max_length=500)
+    decision: Literal["confirmed_duplicate", "not_duplicate"]
+    notes: str = Field(min_length=5, max_length=4000)
+
+    @field_validator("notes")
+    @classmethod
+    def bulk_notes_must_contain_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) < 5:
+            raise ValueError("Review notes must contain at least five non-whitespace characters")
+        return normalized
 
 
 class ReviewResultRequest(BaseModel):
@@ -83,6 +107,9 @@ def _delete_analysis_sessions(
         .filter(SimilarityResult.analysis_id.in_(ids))
         .count()
     )
+    db.query(GeneratedReport).filter(
+        GeneratedReport.analysis_id.in_(ids)
+    ).update({GeneratedReport.analysis_id: None}, synchronize_session=False)
     db.query(SimilarityResult).filter(
         SimilarityResult.analysis_id.in_(ids)
     ).delete(synchronize_session=False)
@@ -465,6 +492,192 @@ def delete_similarity_results(
     )
 
 
+@router.delete("/{analysis_id}/results/{result_id}")
+def delete_single_similarity_result(
+    analysis_id: int,
+    result_id: int,
+    payload: DeleteSingleSimilarityResultRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit result-deletion confirmation is required")
+    return _delete_similarity_results(
+        db,
+        analysis_id,
+        actor,
+        result_ids=[result_id],
+    )
+
+
+@router.delete("/{analysis_id}/clusters/selected")
+def delete_selected_clusters(
+    analysis_id: int,
+    payload: DeleteClustersRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit cluster-deletion confirmation is required")
+    session = db.get(AnalysisSession, analysis_id)
+    if session is None:
+        raise HTTPException(404, "Analysis session not found")
+    if session.status == "running":
+        raise HTTPException(409, "Clusters from a running analysis cannot be deleted")
+
+    cluster_member_sets = [set(members) for members in payload.clusters if len(set(members)) >= 2]
+    if not cluster_member_sets:
+        raise HTTPException(400, "Select at least one valid cluster containing two or more evidence files")
+
+    rows = (
+        db.query(SimilarityResult)
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            or_(
+                SimilarityResult.review_decision.is_(None),
+                SimilarityResult.review_decision != "not_duplicate",
+            ),
+        )
+        .all()
+    )
+    rows_to_delete = [
+        row for row in rows
+        if any(
+            row.evidence_a_id in members and row.evidence_b_id in members
+            for members in cluster_member_sets
+        )
+    ]
+    if not rows_to_delete:
+        raise HTTPException(404, "No matching cluster relationships were found")
+
+    deleted_ids = [row.id for row in rows_to_delete]
+    for row in rows_to_delete:
+        db.delete(row)
+    db.flush()
+    session.exact_duplicate_count = (
+        db.query(func.count(SimilarityResult.id))
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            SimilarityResult.classification == "exact_duplicate",
+        )
+        .scalar()
+        or 0
+    )
+    session.near_duplicate_count = (
+        db.query(func.count(SimilarityResult.id))
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            SimilarityResult.classification == "potential_near_duplicate",
+        )
+        .scalar()
+        or 0
+    )
+    db.add(AuditLog(
+        action="analysis_clusters_deleted",
+        details=(
+            f"Deleted {len(cluster_member_sets)} cluster(s) ({len(deleted_ids)} pair relationship(s)) "
+            f"from analysis {analysis_id}; original evidence files and SHA-256 records were preserved; "
+            f"administrator={actor.username}"
+        ),
+    ))
+    db.commit()
+    return {
+        "deleted_clusters": len(cluster_member_sets),
+        "deleted_results": len(deleted_ids),
+        "exact_duplicate_count": session.exact_duplicate_count,
+        "near_duplicate_count": session.near_duplicate_count,
+        "evidence_files_deleted": 0,
+    }
+
+
+@router.delete("/{analysis_id}/clusters")
+def delete_all_clusters(
+    analysis_id: int,
+    payload: ConfirmAnalysisDeletionRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit cluster-deletion confirmation is required")
+    session = db.get(AnalysisSession, analysis_id)
+    if session is None:
+        raise HTTPException(404, "Analysis session not found")
+    if session.status == "running":
+        raise HTTPException(409, "Clusters from a running analysis cannot be deleted")
+
+    rows = (
+        db.query(SimilarityResult)
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            or_(
+                SimilarityResult.review_decision.is_(None),
+                SimilarityResult.review_decision != "not_duplicate",
+            ),
+        )
+        .all()
+    )
+    analyzed_evidence_ids = [
+        evidence_id
+        for (evidence_id,) in db.query(AnalysisEvidenceHistory.evidence_id)
+        .filter(AnalysisEvidenceHistory.analysis_id == analysis_id)
+        .all()
+    ] or sorted({
+        evidence_id
+        for row in rows
+        for evidence_id in (row.evidence_a_id, row.evidence_b_id)
+    })
+    clusters = cluster_pairwise_matches(
+        analyzed_evidence_ids,
+        ((row.evidence_a_id, row.evidence_b_id) for row in rows),
+    )
+    cluster_member_sets = [set(cluster) for cluster in clusters]
+    rows_to_delete = [
+        row for row in rows
+        if any(
+            row.evidence_a_id in members and row.evidence_b_id in members
+            for members in cluster_member_sets
+        )
+    ]
+    deleted_ids = [row.id for row in rows_to_delete]
+    for row in rows_to_delete:
+        db.delete(row)
+    db.flush()
+    session.exact_duplicate_count = (
+        db.query(func.count(SimilarityResult.id))
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            SimilarityResult.classification == "exact_duplicate",
+        )
+        .scalar()
+        or 0
+    )
+    session.near_duplicate_count = (
+        db.query(func.count(SimilarityResult.id))
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            SimilarityResult.classification == "potential_near_duplicate",
+        )
+        .scalar()
+        or 0
+    )
+    db.add(AuditLog(
+        action="all_analysis_clusters_deleted",
+        details=(
+            f"Deleted all {len(clusters)} cluster(s) ({len(deleted_ids)} pair relationship(s)) "
+            f"from analysis {analysis_id}; original evidence files and SHA-256 records were preserved; "
+            f"administrator={actor.username}"
+        ),
+    ))
+    db.commit()
+    return {
+        "deleted_clusters": len(clusters),
+        "deleted_results": len(deleted_ids),
+        "exact_duplicate_count": session.exact_duplicate_count,
+        "near_duplicate_count": session.near_duplicate_count,
+        "evidence_files_deleted": 0,
+    }
+
+
 @router.get("/{analysis_id}")
 def get_analysis(analysis_id: int, db: Session = Depends(get_db)):
     session = db.get(AnalysisSession, analysis_id)
@@ -565,4 +778,60 @@ def review_similarity_result(
         "review_notes": result.review_notes,
         "reviewed_by": result.reviewed_by,
         "reviewed_at": as_utc(result.reviewed_at),
+    }
+
+
+@router.patch("/{analysis_id}/results/review/bulk")
+def bulk_review_similarity_results(
+    analysis_id: int,
+    payload: BulkReviewResultsRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_authenticated),
+):
+    unique_ids = set(payload.result_ids)
+    if len(unique_ids) != len(payload.result_ids):
+        raise HTTPException(400, "result_ids cannot contain duplicates")
+    results = (
+        db.query(SimilarityResult)
+        .filter(
+            SimilarityResult.analysis_id == analysis_id,
+            SimilarityResult.id.in_(unique_ids),
+        )
+        .all()
+    )
+    if len(results) != len(unique_ids):
+        raise HTTPException(404, "One or more selected analysis results were not found")
+    reviewed_at = datetime.now(timezone.utc)
+    normalized_notes = payload.notes.strip()
+    for result in results:
+        result.reviewed = True
+        result.review_decision = payload.decision
+        result.review_notes = normalized_notes
+        result.reviewed_by = actor.username
+        result.reviewed_at = reviewed_at
+    db.add(AuditLog(
+        action="duplicate_bulk_review_completed",
+        details=(
+            f"Investigator {actor.username} recorded {payload.decision} for "
+            f"{len(results)} result(s) {sorted(unique_ids)} in analysis {analysis_id}: {normalized_notes}"
+        ),
+    ))
+    db.commit()
+    return {
+        "updated": len(results),
+        "decision": payload.decision,
+        "reviewed_by": actor.username,
+        "reviewed_at": as_utc(reviewed_at),
+        "results": [
+            {
+                "id": item.id,
+                "analysis_id": item.analysis_id,
+                "reviewed": item.reviewed,
+                "review_decision": item.review_decision,
+                "review_notes": item.review_notes,
+                "reviewed_by": item.reviewed_by,
+                "reviewed_at": as_utc(item.reviewed_at),
+            }
+            for item in results
+        ],
     }

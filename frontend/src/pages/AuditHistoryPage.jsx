@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { Download, Search, ShieldCheck } from "lucide-react";
+import { Search, ShieldCheck } from "lucide-react";
 import AppLayout from "../layouts/AppLayout";
+import BulkActionToolbar from "../components/BulkActionToolbar";
 import PageTitle from "../components/PageTitle";
+import RecordTablePagination from "../components/RecordTablePagination";
 import SelectAllCheckbox from "../components/SelectAllCheckbox";
+import useRecordSelection from "../hooks/useRecordSelection";
 import { api } from "../services/api";
 import { formatTimestamp } from "../utils/dateTime";
 
@@ -17,9 +20,9 @@ export default function AuditHistoryPage() {
   const [page, setPage] = useState(0);
   const [items, setItems] = useState([]);
   const [total, setTotal] = useState(0);
-  const [selectedIds, setSelectedIds] = useState(new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const selection = useRecordSelection();
 
   useEffect(() => {
     let active = true;
@@ -31,7 +34,7 @@ export default function AuditHistoryPage() {
       if (!active) return;
       setItems(data.items);
       setTotal(data.total);
-      setSelectedIds(new Set());
+      selection.clear();
     }).catch(requestError => {
       if (!active) return;
       setItems([]);
@@ -44,21 +47,11 @@ export default function AuditHistoryPage() {
   }, [search, page]);
 
   const selectedItems = useMemo(
-    () => items.filter(item => selectedIds.has(item.id)),
-    [items, selectedIds],
+    () => items.filter(item => selection.has(item.id)),
+    [items, selection.selectedIds],
   );
-  const selectedOnPage = items.filter(item => selectedIds.has(item.id)).length;
-  const allPageSelected = items.length > 0 && selectedOnPage === items.length;
-  const partiallySelected = selectedOnPage > 0 && !allPageSelected;
-
-  const togglePageSelection = () => {
-    setSelectedIds(current => {
-      const next = new Set(current);
-      if (allPageSelected) items.forEach(item => next.delete(item.id));
-      else items.forEach(item => next.add(item.id));
-      return next;
-    });
-  };
+  const pageIds = items.map(item => item.id);
+  const { allPageSelected, partiallyPageSelected } = selection.getPageState(pageIds);
 
   const exportSelected = () => {
     if (!selectedItems.length) return;
@@ -81,49 +74,68 @@ export default function AuditHistoryPage() {
     URL.revokeObjectURL(url);
   };
 
-  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
-
   return (
     <AppLayout>
       <PageTitle
         eyebrow="PROTECTED RECORDS"
         title="Audit History"
-        description="Review and export immutable source audit events. Hiding dashboard activity does not remove these records."
-        action={<span className="audit-retention-label"><ShieldCheck size={15} /> Retained · no deletion controls</span>}
+        description="Review and export immutable source audit events. Audit history is protected and unrestricted deletion is not permitted."
+        action={<span className="audit-retention-label"><ShieldCheck size={15} /> Protected · deletion disabled</span>}
       />
       {error && <div className="status-message" role="alert">{error}</div>}
       <section className="panel audit-history-panel">
         <div className="audit-toolbar">
           <label className="search audit-search">
             <Search size={16} />
-            <input aria-label="Search audit history" placeholder="Search action or details" value={search} onChange={event => { setSearch(event.target.value); setPage(0); }} />
+            <input
+              aria-label="Search audit history"
+              placeholder="Search action or details"
+              value={search}
+              onChange={event => { setSearch(event.target.value); setPage(0); }}
+            />
           </label>
-          <div className="audit-toolbar-actions">
-            <span>{total.toLocaleString()} retained event(s)</span>
-            <button className="button ghost compact" disabled={!selectedItems.length} onClick={exportSelected}>
-              <Download size={14} /> Export Selected ({selectedItems.length})
-            </button>
-            <button className="button ghost compact" disabled={!selectedItems.length} onClick={() => setSelectedIds(new Set())}>Clear Selection</button>
-          </div>
+          <span className="evidence-result-count">{total.toLocaleString()} retained event(s)</span>
         </div>
+
+        <BulkActionToolbar
+          selectedCount={selection.selectedCount}
+          recordLabel="audit event"
+          onExportSelected={exportSelected}
+          exportLabel="Export Selected CSV"
+          onClear={selection.clear}
+        />
+
         <div className="table-scroll">
           <table className="audit-table">
             <thead>
               <tr>
-                <th><SelectAllCheckbox checked={allPageSelected} indeterminate={partiallySelected} onChange={togglePageSelection} label="Select all audit records on this page" /></th>
-                <th>Action</th><th>Record details</th><th>Occurred (UTC)</th><th>Feed status</th>
+                <th className="checkbox-col">
+                  <SelectAllCheckbox
+                    checked={allPageSelected}
+                    indeterminate={partiallyPageSelected}
+                    onChange={() => selection.togglePage(pageIds)}
+                    label="Select all audit records on this page"
+                  />
+                </th>
+                <th>Action</th>
+                <th>Record details</th>
+                <th>Occurred (IST)</th>
+                <th>Feed status</th>
               </tr>
             </thead>
             <tbody>
               {items.map(item => (
-                <tr key={item.id}>
-                  <td><input className="history-checkbox" type="checkbox" aria-label={`Select audit event ${item.id}`} checked={selectedIds.has(item.id)} onChange={() => setSelectedIds(current => {
-                    const next = new Set(current);
-                    if (next.has(item.id)) next.delete(item.id);
-                    else next.add(item.id);
-                    return next;
-                  })} /></td>
-                  <td><span className="audit-action">{item.action.replaceAll("_", " ")}</span><small>Event #{item.id}</small></td>
+                <tr key={item.id} className={selection.has(item.id) ? "row-selected" : ""}>
+                  <td className="checkbox-col">
+                    <input
+                      className="history-checkbox"
+                      type="checkbox"
+                      aria-label={`Select audit event ${item.id}`}
+                      checked={selection.has(item.id)}
+                      onChange={() => selection.toggle(item.id)}
+                    />
+                  </td>
+                  <td><span className="audit-action">{item.action.replaceAll("_", " ")}</span><small className="evidence-identifier">Event #{item.id}</small></td>
                   <td className="audit-details">{item.details}</td>
                   <td>{formatTimestamp(item.created_at)}</td>
                   <td><span className={`badge ${item.archived_from_dashboard_feed ? "audit-archived" : "audit-visible"}`}>{item.archived_from_dashboard_feed ? "Archived from feed" : "Visible in feed"}</span></td>
@@ -133,13 +145,14 @@ export default function AuditHistoryPage() {
           </table>
         </div>
         {!items.length && <div className="empty">{loading ? "Loading retained audit records…" : "No audit events match this search."}</div>}
-        <footer className="table-pagination">
-          <span>Page {page + 1} of {pageCount}</span>
-          <div>
-            <button className="button ghost compact" disabled={page === 0 || loading} onClick={() => setPage(current => current - 1)}>Previous</button>
-            <button className="button ghost compact" disabled={page + 1 >= pageCount || loading} onClick={() => setPage(current => current + 1)}>Next</button>
-          </div>
-        </footer>
+        <RecordTablePagination
+          total={total}
+          page={page}
+          pageSize={PAGE_SIZE}
+          loading={loading}
+          label="events"
+          onPageChange={setPage}
+        />
       </section>
     </AppLayout>
   );

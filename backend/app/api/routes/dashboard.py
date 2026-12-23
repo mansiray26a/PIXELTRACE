@@ -20,6 +20,7 @@ from app.models.models import (
     AuditLog,
     EvidenceFile,
     EvidenceLifecycleEvent,
+    GeneratedReport,
     SimilarityResult,
 )
 from app.services.audit_activity import archive_activity
@@ -390,4 +391,211 @@ def archive_visible_activity(
         "archived": record.target_count,
         "administrative_record_id": record.id,
         "audit_records_preserved": True,
+    }
+
+
+@router.get("/analytics")
+def consolidated_analytics(db: Session = Depends(get_db)):
+    """Single consolidated analytics endpoint serving the four required sections from live DB data."""
+    synchronize_evidence_storage(db)
+
+    active_evidence = (
+        db.query(EvidenceFile)
+        .filter(EvidenceFile.storage_status == "active")
+        .all()
+    )
+    active_ids = {item.id for item in active_evidence}
+    total_evidence = len(active_evidence)
+    unique_evidence = len({item.sha256 for item in active_evidence if item.sha256})
+
+    completed_sessions = (
+        db.query(AnalysisSession)
+        .filter(AnalysisSession.status == "completed")
+        .order_by(AnalysisSession.created_at.asc(), AnalysisSession.id.asc())
+        .all()
+    )
+    latest_session = completed_sessions[-1] if completed_sessions else None
+
+    exact_pairs = set()
+    near_pairs = set()
+    pending_reviews = 0
+    confirmed_findings = 0
+    dismissed_findings = 0
+    cluster_pairs = set()
+    confirmed_pairs = set()
+    latest_results_count = 0
+
+    if latest_session:
+        latest_results = (
+            db.query(SimilarityResult)
+            .filter(SimilarityResult.analysis_id == latest_session.id)
+            .all()
+        )
+        for result in latest_results:
+            if result.evidence_a_id not in active_ids or result.evidence_b_id not in active_ids:
+                continue
+            latest_results_count += 1
+            pair = tuple(sorted((result.evidence_a_id, result.evidence_b_id)))
+            if result.classification == "exact_duplicate":
+                exact_pairs.add(pair)
+            elif result.classification == "potential_near_duplicate":
+                near_pairs.add(pair)
+
+            if not result.reviewed:
+                pending_reviews += 1
+            elif result.review_decision == "confirmed_duplicate":
+                confirmed_findings += 1
+                confirmed_pairs.add(pair)
+            elif result.review_decision == "not_duplicate":
+                dismissed_findings += 1
+
+            if result.review_decision != "not_duplicate":
+                cluster_pairs.add(pair)
+
+    near_pairs.difference_update(exact_pairs)
+    evidence_clusters = cluster_pairwise_matches(active_ids, cluster_pairs)
+    confirmed_groups = cluster_pairwise_matches(active_ids, confirmed_pairs)
+
+    # Distinct evidence IDs that participate in any exact or near match in latest analysis
+    matched_evidence_ids = {
+        eid for pair in (exact_pairs | near_pairs) for eid in pair
+    }
+    unmatched_evidence_count = max(0, total_evidence - len(matched_evidence_ids))
+
+    uploaded_event_count = db.query(EvidenceLifecycleEvent).filter(
+        EvidenceLifecycleEvent.event_type == "uploaded"
+    ).count()
+    uploaded_audit_count = db.query(AuditLog).filter(AuditLog.action == "file_uploaded").count()
+    deleted_event_count = db.query(EvidenceLifecycleEvent).filter(
+        EvidenceLifecycleEvent.event_type == "permanently_deleted"
+    ).count()
+    deleted_audit_count = db.query(AuditLog).filter(
+        AuditLog.action == "evidence_permanently_deleted"
+    ).count()
+    analyses_audit_count = db.query(AuditLog).filter(
+        AuditLog.action == "analysis_completed"
+    ).count()
+    analyses_history_count = db.query(AnalysisHistoryRecord).count()
+    total_reports = db.query(GeneratedReport).count()
+
+    # Determine which active files have NOT been included in the latest completed analysis
+    analyzed_ids_in_latest: set[int] = set()
+    if latest_session:
+        analyzed_ids_in_latest = {
+            eid for (eid,) in db.query(AnalysisEvidenceHistory.evidence_id)
+            .filter(AnalysisEvidenceHistory.analysis_id == latest_session.id)
+            .all()
+        }
+    unanalyzed_files = [
+        item for item in active_evidence
+        if item.id not in analyzed_ids_in_latest
+    ]
+    # Sort newest first to identify the latest upload batch (within 2 minutes of newest file)
+    sorted_active = sorted(
+        active_evidence,
+        key=lambda item: (as_utc(item.created_at) or datetime.min.replace(tzinfo=timezone.utc), item.id),
+        reverse=True,
+    )
+    latest_upload_batch: list[EvidenceFile] = []
+    if sorted_active:
+        newest_time = as_utc(sorted_active[0].created_at)
+        for item in sorted_active:
+            item_time = as_utc(item.created_at)
+            if newest_time and item_time and (newest_time - item_time).total_seconds() <= 120:
+                latest_upload_batch.append(item)
+            else:
+                break
+
+    # Lifetime unique pairs across all retained analysis pair history
+    lifetime_exact_pairs = set()
+    lifetime_near_pairs = set()
+    for pair_record in db.query(AnalysisPairHistory).all():
+        pair = tuple(sorted((pair_record.evidence_a_id, pair_record.evidence_b_id)))
+        if pair_record.classification == "exact_duplicate":
+            lifetime_exact_pairs.add(pair)
+        elif pair_record.classification == "potential_near_duplicate":
+            lifetime_near_pairs.add(pair)
+    lifetime_near_pairs.difference_update(lifetime_exact_pairs)
+
+    total_unique_evidence_processed = db.query(
+        func.count(func.distinct(AnalysisEvidenceHistory.evidence_id))
+    ).scalar() or 0
+
+    analysis_out_of_sync = (
+        (total_evidence > 0 and latest_session is None)
+        or len(unanalyzed_files) > 0
+        or (latest_session is not None and len(analyzed_ids_in_latest & active_ids) != total_evidence)
+    )
+
+    analysis_trends = [
+        {
+            "analysis_id": session.id,
+            "label": f"#{session.id}",
+            "date": as_utc(session.completed_at or session.created_at),
+            "total_files": session.total_images,
+            "exact_duplicates": session.exact_duplicate_count,
+            "near_duplicates": session.near_duplicate_count,
+            "total_findings": session.exact_duplicate_count + session.near_duplicate_count,
+            "algorithm": session.algorithm,
+            "status": session.status,
+        }
+        for session in completed_sessions[-20:]
+    ]
+
+    return {
+        "updated_at": as_utc(datetime.now(timezone.utc)),
+        "latest_analysis_id": latest_session.id if latest_session else None,
+        "freshness": {
+            "active_files_count": total_evidence,
+            "latest_analysis_id": latest_session.id if latest_session else None,
+            "latest_analysis_files_count": latest_session.total_images if latest_session else 0,
+            "latest_analysis_at": as_utc(latest_session.completed_at or latest_session.created_at) if latest_session else None,
+            "unanalyzed_files_count": len(unanalyzed_files),
+            "analysis_out_of_sync": analysis_out_of_sync,
+            "latest_upload_batch_count": len(latest_upload_batch),
+            "latest_upload_batch": [
+                {
+                    "id": item.id,
+                    "original_name": item.original_name,
+                    "format": item.format,
+                    "file_size": item.file_size,
+                    "created_at": as_utc(item.created_at),
+                }
+                for item in latest_upload_batch
+            ],
+        },
+        "evidence_statistics": {
+            "total_evidence": total_evidence,
+            "unique_evidence": unique_evidence,
+            "exact_duplicate_findings": len(exact_pairs),
+            "potential_near_duplicate_pairs": len(near_pairs),
+            "total_files_ever_uploaded": max(uploaded_event_count, uploaded_audit_count),
+            "total_files_permanently_deleted": max(deleted_event_count, deleted_audit_count),
+            "total_analyses_performed": max(analyses_audit_count, analyses_history_count),
+        },
+        "overall_statistics": {
+            "total_files_ever_uploaded": max(uploaded_event_count, uploaded_audit_count),
+            "total_files_permanently_deleted": max(deleted_event_count, deleted_audit_count),
+            "total_analyses_performed": max(analyses_audit_count, analyses_history_count),
+            "total_unique_evidence_records_processed": total_unique_evidence_processed,
+            "lifetime_exact_duplicate_pairs": len(lifetime_exact_pairs),
+            "lifetime_near_duplicate_pairs": len(lifetime_near_pairs),
+            "total_reports": total_reports,
+        },
+        "detection_distribution": [
+            {"key": "exact", "name": "Exact Duplicates", "value": len(exact_pairs)},
+            {"key": "near", "name": "Near Duplicates", "value": len(near_pairs)},
+            {"key": "unique", "name": "Unique Evidence", "value": unique_evidence},
+            {"key": "unmatched", "name": "Unmatched Files", "value": unmatched_evidence_count},
+        ],
+        "analysis_trends": analysis_trends,
+        "investigation_metrics": {
+            "pending_reviews": pending_reviews,
+            "confirmed_findings": confirmed_findings,
+            "dismissed_findings": dismissed_findings,
+            "total_findings": latest_results_count,
+            "evidence_clusters": len(evidence_clusters),
+            "confirmed_groups": len(confirmed_groups),
+            "total_reports": total_reports,
+        },
     }

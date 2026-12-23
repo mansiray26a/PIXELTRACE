@@ -204,3 +204,17 @@ class AnalysisPairHistory(Base):
     evidence_a_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     evidence_b_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     classification: Mapped[str] = mapped_column(String(30))
+
+
+class GeneratedReport(Base):
+    __tablename__ = "generated_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    analysis_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    algorithm: Mapped[str] = mapped_column(String(120), default="SHA-256 + pHash")
+    total_evidence_files: Mapped[int] = mapped_column(Integer, default=0)
+    exact_duplicate_count: Mapped[int] = mapped_column(Integer, default=0)
+    near_duplicate_count: Mapped[int] = mapped_column(Integer, default=0)
+    generated_by: Mapped[str] = mapped_column(String(100), default="local_operator")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

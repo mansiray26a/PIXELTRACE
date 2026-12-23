@@ -3,6 +3,7 @@ import { Fingerprint, UploadCloud } from "lucide-react";
 import AppLayout from "../layouts/AppLayout";
 import PageTitle from "../components/PageTitle";
 import { api } from "../services/api";
+import { notifyDataChanged } from "../utils/workspaceEvents";
 
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
 const MAX_FILE_COUNT = 50;
@@ -39,6 +40,7 @@ export default function UploadPage() {
       });
       setStatus(`${data.uploaded} file(s) uploaded and hashed successfully.`);
       setFiles([]);
+      notifyDataChanged("evidence");
     } catch (error) {
       setStatus(error.response?.data?.detail || "Upload failed. Check the backend connection.");
     } finally {

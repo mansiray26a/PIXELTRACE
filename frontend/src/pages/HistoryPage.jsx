@@ -1,14 +1,24 @@
 import { useEffect, useRef, useState } from "react";
-import { Clock3, Search, Trash2, UploadCloud, X } from "lucide-react";
+import { Clock3, Lock, Search, Trash2, UploadCloud, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import AppLayout from "../layouts/AppLayout";
+import AdminDeleteNotice from "../components/AdminDeleteNotice";
+import BulkActionToolbar from "../components/BulkActionToolbar";
+import ConfirmDialog from "../components/ConfirmDialog";
 import PageTitle from "../components/PageTitle";
+import RecordTablePagination from "../components/RecordTablePagination";
 import SelectAllCheckbox from "../components/SelectAllCheckbox";
+import useRecordSelection from "../hooks/useRecordSelection";
 import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { formatTimestamp } from "../utils/dateTime";
+import { notifyDataChanged } from "../utils/workspaceEvents";
 
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 25;
+
+function csvCell(value) {
+  return `"${String(value ?? "").replaceAll('"', '""')}"`;
+}
 
 export default function HistoryPage() {
   const { user } = useAuth();
@@ -16,13 +26,13 @@ export default function HistoryPage() {
   const [items, setItems] = useState([]);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState(new Set());
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notification, setNotification] = useState(null);
   const [dialogAction, setDialogAction] = useState(null);
   const [page, setPage] = useState(0);
   const requestSequence = useRef(0);
+  const selection = useRecordSelection();
 
   const loadHistory = async (searchTerm = search, requestId = ++requestSequence.current) => {
     setLoading(true);
@@ -31,13 +41,13 @@ export default function HistoryPage() {
       if (requestId !== requestSequence.current) return;
       setItems(data.items);
       setHistoryTotal(data.all_total);
-      setSelected(new Set());
+      selection.clear();
       setNotification(current => current?.type === "error" ? null : current);
     } catch (error) {
       if (requestId !== requestSequence.current) return;
       setItems([]);
       setHistoryTotal(0);
-      setSelected(new Set());
+      selection.clear();
       setNotification({
         type: "error",
         message: error.response?.data?.detail || "Could not load history. Check the backend connection.",
@@ -53,13 +63,20 @@ export default function HistoryPage() {
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  const toggleEntry = entryId => {
-    setSelected(current => {
-      const next = new Set(current);
-      if (next.has(entryId)) next.delete(entryId);
-      else next.add(entryId);
-      return next;
-    });
+  const exportSelected = () => {
+    const rows = items.filter(item => selection.has(item.entry_id));
+    if (!rows.length) return;
+    const csvRows = [
+      ["Entry ID", "Evidence ID", "Filename", "SHA-256", "Analysis Status", "Uploaded UTC"],
+      ...rows.map(item => [item.entry_id, item.evidence_id, item.filename, item.sha256, item.analysis_status, item.uploaded_at]),
+    ];
+    const csv = csvRows.map(row => row.map(csvCell).join(",")).join("\r\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "pixeltrace-evidence-history.csv";
+    anchor.click();
+    URL.revokeObjectURL(url);
   };
 
   const confirmDeletion = async () => {
@@ -67,22 +84,28 @@ export default function HistoryPage() {
     setBusy(true);
     setNotification(null);
     try {
-      const response = dialogAction === "selected"
-        ? await api.delete("/api/history/selected", {
-          data: { entry_ids: Array.from(selected), confirm_deletion: true },
+      const response = dialogAction.type === "single"
+        ? await api.delete(`/api/history/${dialogAction.item.entry_id}`, {
+          data: { confirm_deletion: true },
         })
-        : await api.delete("/api/history", {
-          data: { confirm_deletion: true, search: dialogAction === "filtered" ? search : "" },
-        });
+        : dialogAction.type === "selected"
+          ? await api.delete("/api/history/selected", {
+            data: { entry_ids: selection.toArray(), confirm_deletion: true },
+          })
+          : await api.delete("/api/history", {
+            data: { confirm_deletion: true, search: dialogAction.type === "filtered" ? search : "" },
+          });
       const deleted = response.data.deleted;
       setDialogAction(null);
-      setSelected(new Set());
+      selection.clear();
       setNotification({
         type: "success",
         message: `${deleted} history record(s) removed. Original evidence files and analysis records were retained.`,
       });
       await loadHistory(search);
+      notifyDataChanged("history");
     } catch (error) {
+      setDialogAction(null);
       setNotification({
         type: "error",
         message: error.response?.data?.detail || "History deletion failed. No evidence files were deleted.",
@@ -95,18 +118,8 @@ export default function HistoryPage() {
   const pageCount = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
   const pageItems = items.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
-  const selectedOnPage = pageItems.filter(item => selected.has(item.entry_id)).length;
-  const allPageSelected = pageItems.length > 0 && selectedOnPage === pageItems.length;
-  const partiallySelected = selectedOnPage > 0 && !allPageSelected;
-
-  const toggleCurrentPage = () => {
-    setSelected(current => {
-      const next = new Set(current);
-      if (allPageSelected) pageItems.forEach(item => next.delete(item.entry_id));
-      else pageItems.forEach(item => next.add(item.entry_id));
-      return next;
-    });
-  };
+  const pageEntryIds = pageItems.map(item => item.entry_id);
+  const { allPageSelected, partiallyPageSelected } = selection.getPageState(pageEntryIds);
 
   return (
     <AppLayout>
@@ -114,6 +127,21 @@ export default function HistoryPage() {
         eyebrow="WORKSPACE / HISTORY"
         title="Evidence History"
         description="Trace active evidence records through upload and analysis activity. Removing a history entry does not delete evidence."
+        action={
+          <div className="page-title-actions-group">
+            {isAdmin && search.trim() && items.length > 0 && (
+              <button className="button danger-outline compact" disabled={busy} onClick={() => setDialogAction({ type: "filtered" })}>
+                <Trash2 size={14} />Delete Filtered ({items.length})
+              </button>
+            )}
+            {isAdmin && (
+              <button className="button danger-outline compact" disabled={!historyTotal || busy} onClick={() => setDialogAction({ type: "all" })}>
+                <Trash2 size={14} />Delete All ({historyTotal})
+              </button>
+            )}
+            <Link className="button primary compact" to="/upload"><UploadCloud size={15} />Upload Evidence</Link>
+          </div>
+        }
       />
       {notification && (
         <div className={`history-notice ${notification.type}`} role={notification.type === "error" ? "alert" : "status"}>
@@ -121,74 +149,92 @@ export default function HistoryPage() {
           <button className="icon-button" aria-label="Dismiss notification" onClick={() => setNotification(null)}><X size={16} /></button>
         </div>
       )}
+      <AdminDeleteNotice />
 
       <section className="history-panel panel">
         <div className="history-toolbar">
           <label className="search history-search">
-            <Search size={17} />
+            <Search size={16} />
             <input
               aria-label="Search history by filename"
               placeholder="Search history by filename..."
               value={search}
               onChange={event => {
-                setSelected(new Set());
+                selection.clear();
                 setSearch(event.target.value);
                 setPage(0);
               }}
             />
           </label>
-          <Link className="button primary" to="/upload"><UploadCloud size={16} />Search New Images</Link>
+          <div className="evidence-result-count">
+            <span>{items.length.toLocaleString()} matching · {historyTotal.toLocaleString()} total history records</span>
+            {isAdmin && items.length > 0 && items.length <= 500 && (
+              <button
+                className="button ghost compact"
+                type="button"
+                disabled={busy || (selection.selectedCount === items.length && items.every(item => selection.has(item.entry_id)))}
+                onClick={() => selection.selectAll(items.map(item => item.entry_id))}
+              >
+                Select Filtered ({items.length})
+              </button>
+            )}
+          </div>
         </div>
 
-        {isAdmin && <div className="history-actions">
-          <div className="selection-actions">
-            <SelectAllCheckbox checked={allPageSelected} indeterminate={partiallySelected} onChange={toggleCurrentPage} label="Select all history records on this page" />
-            <button className="button ghost" disabled={!pageItems.length || allPageSelected} onClick={toggleCurrentPage}>Select Page</button>
-            <button className="button ghost" disabled={!items.length || items.length > 500 || (selected.size === items.length && items.every(item => selected.has(item.entry_id)))} onClick={() => setSelected(new Set(items.map(item => item.entry_id)))}>Select Filtered ({items.length})</button>
-            <button className="button ghost" disabled={!selected.size} onClick={() => setSelected(new Set())}>Clear Selection</button>
-            <span className="selection-count">{selected.size} selected</span>
-          </div>
-          <div className="deletion-actions">
-            <button className="button danger-outline" disabled={!selected.size || selected.size > 500 || busy} onClick={() => setDialogAction("selected")}>
-              <Trash2 size={15} />Remove Selected
-            </button>
-            {search.trim() && <button className="button danger-outline" disabled={!items.length || busy} onClick={() => setDialogAction("filtered")}>
-              Clear Filtered ({items.length})
-            </button>}
-            <button className="button danger-outline" disabled={!historyTotal || busy} onClick={() => setDialogAction("all")}>
-              Clear All History ({historyTotal})
-            </button>
-          </div>
-        </div>}
+        {isAdmin && (
+          <BulkActionToolbar
+            selectedCount={selection.selectedCount}
+            recordLabel="history record"
+            onDeleteSelected={() => setDialogAction({ type: "selected" })}
+            deleteDisabled={selection.selectedCount > 500}
+            warning={selection.selectedCount > 500 ? "Select up to 500 records per batch." : ""}
+            onExportSelected={exportSelected}
+            exportLabel="Export Selected"
+            onClear={selection.clear}
+            busy={busy}
+          />
+        )}
 
         {loading ? <div className="empty"><Clock3 size={18} /> Loading history...</div> : items.length ? (
           <div className="history-table-wrap">
             <table className="history-table">
               <thead>
                 <tr>
-                  {isAdmin && <th><SelectAllCheckbox checked={allPageSelected} indeterminate={partiallySelected} onChange={toggleCurrentPage} label="Select all history records on this page" /></th>}
+                  {isAdmin && (
+                    <th className="checkbox-col">
+                      <SelectAllCheckbox
+                        checked={allPageSelected}
+                        indeterminate={partiallyPageSelected}
+                        onChange={() => selection.togglePage(pageEntryIds)}
+                        label="Select all history records on this page"
+                      />
+                    </th>
+                  )}
                   <th>Evidence</th>
                   <th>Uploaded (IST)</th>
                   <th>SHA-256 status</th>
                   <th>Analysis status</th>
                   <th>Similarity results</th>
+                  <th className="actions-col">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {pageItems.map(item => (
-                  <tr key={item.entry_id}>
-                    {isAdmin && <td>
-                      <input
-                        className="history-checkbox"
-                        type="checkbox"
-                        aria-label={`Select ${item.filename}`}
-                        checked={selected.has(item.entry_id)}
-                        onChange={() => toggleEntry(item.entry_id)}
-                      />
-                    </td>}
+                  <tr key={item.entry_id} className={selection.has(item.entry_id) ? "row-selected" : ""}>
+                    {isAdmin && (
+                      <td className="checkbox-col">
+                        <input
+                          className="history-checkbox"
+                          type="checkbox"
+                          aria-label={`Select ${item.filename}`}
+                          checked={selection.has(item.entry_id)}
+                          onChange={() => selection.toggle(item.entry_id)}
+                        />
+                      </td>
+                    )}
                     <td className="history-file">
                       <strong>{item.filename}</strong>
-                      <small>SHA-256 · {item.sha256.slice(0, 20)}...</small>
+                      <small>E-{String(item.evidence_id).padStart(6, "0")} · SHA-256 {item.sha256.slice(0, 16)}...</small>
                     </td>
                     <td className="history-date">{formatTimestamp(item.uploaded_at)}</td>
                     <td><span className={`badge ${item.sha256_status === "recorded" ? "history-recorded" : "history-missing"}`}>{item.sha256_status}</span></td>
@@ -198,27 +244,26 @@ export default function HistoryPage() {
                     </td>
                     <td className="history-results">
                       {item.similarity_results.length ? (
-                        <>
-                          {item.similarity_results.map((match, index) => (
-                            <div className="history-match" key={`${match.evidence_id}-${index}`}>
-                              <span className={`badge ${match.classification}`}>{match.classification.replaceAll("_", " ")}</span>
-                              <span>{match.filename}</span>
-                              <small>{match.similarity_percent ?? "—"}% · distance {match.hamming_distance ?? "—"}</small>
-                            </div>
-                          ))}
-                        </>
+                        item.similarity_results.map((match, index) => (
+                          <div className="history-match" key={`${match.evidence_id}-${index}`}>
+                            <span className={`badge ${match.classification}`}>{match.classification.replaceAll("_", " ")}</span>
+                            <span>{match.filename}</span>
+                            <small>{match.similarity_percent ?? "—"}% · distance {match.hamming_distance ?? "—"}</small>
+                          </div>
+                        ))
                       ) : item.analysis_history.length ? <span className="muted">No matches in latest analysis</span> : <span className="muted">Not analyzed</span>}
-                      {item.analysis_history.length > 1 && (
-                        <details className="history-older-runs">
-                          <summary>View all {item.analysis_history.length} analysis runs</summary>
-                          {item.analysis_history.map(run => (
-                            <div className="older-run" key={run.analysis_id}>
-                              <strong>Analysis #{run.analysis_id} · {formatTimestamp(run.completed_at || run.created_at)}</strong>
-                              <span>{run.matches.length ? run.matches.map(match => `${match.filename}: ${match.similarity_percent ?? "—"}%`).join("; ") : "No matches"}</span>
-                            </div>
-                          ))}
-                        </details>
-                      )}
+                    </td>
+                    <td className="actions-col">
+                      <button
+                        className="button danger-outline compact"
+                        type="button"
+                        disabled={!isAdmin || busy}
+                        title={!isAdmin ? "Administrator permission required to delete history" : `Delete history record for ${item.filename}`}
+                        aria-label={`Delete history record for ${item.filename}`}
+                        onClick={() => isAdmin && setDialogAction({ type: "single", item })}
+                      >
+                        {isAdmin ? <Trash2 size={14} /> : <Lock size={14} />}Delete
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -226,30 +271,48 @@ export default function HistoryPage() {
             </table>
           </div>
         ) : <div className="empty">No history records found. Upload images to start an investigation.</div>}
-        <footer className="table-pagination">
-          <span>Showing {items.length ? currentPage * PAGE_SIZE + 1 : 0}–{Math.min((currentPage + 1) * PAGE_SIZE, items.length)} of {items.length} matches</span>
-          <div>
-            <button className="button ghost compact" disabled={currentPage === 0 || loading} onClick={() => setPage(currentPage - 1)}>Previous</button>
-            <button className="button ghost compact" disabled={currentPage + 1 >= pageCount || loading} onClick={() => setPage(currentPage + 1)}>Next</button>
-          </div>
-        </footer>
+
+        <RecordTablePagination
+          total={items.length}
+          page={currentPage}
+          pageSize={PAGE_SIZE}
+          loading={loading}
+          label="records"
+          onPageChange={setPage}
+        />
       </section>
 
-      <p className="history-safety-note">Removing history only hides these records. It never deletes original evidence files, hashes, analysis results, or audit logs. Permanent evidence deletion is not available from this page.</p>
+      <p className="history-safety-note">Removing history only hides these records. It never deletes original evidence files, hashes, analysis results, or audit logs.</p>
 
-      {dialogAction && isAdmin && (
-        <div className="dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !busy) setDialogAction(null); }}>
-          <section className="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="history-dialog-title">
-            <div className="dialog-icon"><Trash2 size={20} /></div>
-            <h2 id="history-dialog-title">{dialogAction === "all" ? `Clear all ${historyTotal} history records?` : dialogAction === "filtered" ? `Clear ${items.length} filtered history record(s)?` : `Remove ${selected.size} selected record(s)?`}</h2>
-            <p>This action removes history records from the History page. Original evidence files, SHA-256 hashes, analysis results, and protected audit logs will be retained.{dialogAction === "filtered" ? ` Only records matching “${search}” are in scope.` : ""}</p>
-            <div className="dialog-actions">
-              <button className="button ghost" disabled={busy} onClick={() => setDialogAction(null)}>Cancel</button>
-              <button className="button primary" disabled={busy} onClick={confirmDeletion}>{busy ? "Removing..." : "Confirm Removal"}</button>
-            </div>
-          </section>
-        </div>
-      )}
+      <ConfirmDialog
+        open={Boolean(dialogAction && isAdmin)}
+        title={
+          dialogAction?.type === "single"
+            ? `Remove history record for "${dialogAction.item.filename}"?`
+            : dialogAction?.type === "all"
+              ? "Delete all evidence history records?"
+              : dialogAction?.type === "filtered"
+                ? "Delete filtered history records?"
+                : "Delete selected history records?"
+        }
+        affectedCount={
+          dialogAction?.type === "single"
+            ? 1
+            : dialogAction?.type === "all"
+              ? historyTotal
+              : dialogAction?.type === "filtered"
+                ? items.length
+                : selection.selectedCount
+        }
+        affectedLabel="history record"
+        description={
+          `This action removes history entries from the History page only. Original evidence files, SHA-256 hashes, analysis results, and protected audit logs remain preserved.${dialogAction?.type === "filtered" ? ` Only records matching "${search}" are in scope.` : ""}`
+        }
+        confirmLabel="Confirm Removal"
+        busy={busy}
+        onCancel={() => setDialogAction(null)}
+        onConfirm={confirmDeletion}
+      />
     </AppLayout>
   );
 }

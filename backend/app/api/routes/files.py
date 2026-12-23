@@ -2,6 +2,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, UnidentifiedImageError
@@ -42,6 +44,12 @@ class PermanentDeleteRequest(BaseModel):
 
 
 class PermanentDeleteAllRequest(BaseModel):
+    confirm_permanent_deletion: bool = False
+    search: str = Field(default="", max_length=255)
+    file_class: Literal["all", "images", "opaque"] = "all"
+
+
+class PermanentDeleteOneRequest(BaseModel):
     confirm_permanent_deletion: bool = False
 
 
@@ -397,14 +405,31 @@ def permanently_delete_all_evidence(
     if not payload.confirm_permanent_deletion:
         raise HTTPException(400, "Explicit permanent-deletion confirmation is required")
     synchronize_evidence_storage(db)
+    query = db.query(EvidenceFile.id).filter(EvidenceFile.storage_status == "active")
+    normalized_search = payload.search.strip()
+    if normalized_search:
+        query = query.filter(EvidenceFile.original_name.ilike(f"%{normalized_search}%"))
+    if payload.file_class == "images":
+        query = query.filter(EvidenceFile.format.isnot(None))
+    elif payload.file_class == "opaque":
+        query = query.filter(EvidenceFile.format.is_(None))
     evidence_ids = [
         evidence_id
-        for (evidence_id,) in db.query(EvidenceFile.id)
-        .filter(EvidenceFile.storage_status == "active")
-        .order_by(EvidenceFile.id)
-        .all()
+        for (evidence_id,) in query.order_by(EvidenceFile.id).all()
     ]
     return _permanently_delete_evidence_ids(evidence_ids, db, actor)
+
+
+@router.delete("/permanent/{file_id}")
+def permanently_delete_single_evidence(
+    file_id: int,
+    payload: PermanentDeleteOneRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    if not payload.confirm_permanent_deletion:
+        raise HTTPException(400, "Explicit permanent-deletion confirmation is required")
+    return _permanently_delete_evidence_ids([file_id], db, actor)
 
 
 @router.get("/{file_id}/image")

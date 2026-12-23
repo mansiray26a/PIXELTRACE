@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import {
-  Archive, BarChart3, ChevronLeft, ChevronRight, Clock3, FileText, Fingerprint,
+  Archive, ArrowLeftRight, BarChart3, ChevronRight, Clock3, FileText, Fingerprint,
   Info, LayoutDashboard, LogOut, Menu, PanelLeftClose, PanelLeftOpen, ShieldCheck,
   UploadCloud, UserRoundCheck, X,
 } from "lucide-react";
@@ -13,6 +13,7 @@ const navigation = [
     label: "Workspace",
     items: [
       { to: "/dashboard", label: "Overview", icon: LayoutDashboard, end: true },
+      { to: "/analytics", label: "Analytics", icon: BarChart3, end: true },
       { to: "/library", label: "Evidence", icon: Archive },
       { to: "/upload", label: "Upload Evidence", icon: UploadCloud },
     ],
@@ -23,7 +24,7 @@ const navigation = [
       { to: "/analysis", label: "Run Analysis", icon: Fingerprint, end: true },
       { to: "/analysis#exact-duplicates", label: "Exact Duplicates", icon: Fingerprint, anchor: true },
       { to: "/analysis#near-duplicates", label: "Near Duplicates", icon: Fingerprint, anchor: true },
-      { to: "/analysis#comparison-workspace", label: "Comparison Workspace", icon: BarChart3, anchor: true },
+      { to: "/analysis#comparison-workspace", label: "Comparison Workspace", icon: ArrowLeftRight, anchor: true },
       { to: "/analysis#analysis-history", label: "Analysis History", icon: Clock3, anchor: true },
     ],
   },
@@ -51,9 +52,11 @@ const navigation = [
 
 const pageNames = [
   ["/dashboard", "Overview"],
+  ["/analytics", "Analytics"],
   ["/library", "Evidence"],
   ["/upload", "Upload Evidence"],
   ["/analysis", "Analysis"],
+  ["/comparison", "Comparison Workspace"],
   ["/history", "Evidence History"],
   ["/reports", "Reports"],
   ["/audit", "Audit History"],

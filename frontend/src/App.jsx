@@ -5,6 +5,7 @@ import RequireAuth from "./layouts/RequireAuth";
 const AboutPage = lazy(() => import("./pages/AboutPage"));
 const AccessRequestsPage = lazy(() => import("./pages/AccessRequestsPage"));
 const AnalysisPage = lazy(() => import("./pages/AnalysisPage"));
+const AnalyticsPage = lazy(() => import("./pages/AnalyticsPage"));
 const AuditHistoryPage = lazy(() => import("./pages/AuditHistoryPage"));
 const ComparisonPage = lazy(() => import("./pages/ComparisonPage"));
 const DashboardPage = lazy(() => import("./pages/DashboardPage"));
@@ -28,6 +29,7 @@ export default function App() {
         <Route path="/access-requests" element={<RequireAuth adminOnly><AccessRequestsPage /></RequireAuth>} />
         <Route path="/audit" element={<RequireAuth adminOnly><AuditHistoryPage /></RequireAuth>} />
         <Route path="/dashboard" element={<RequireAuth><DashboardPage /></RequireAuth>} />
+        <Route path="/analytics" element={<RequireAuth><AnalyticsPage /></RequireAuth>} />
         <Route path="/upload" element={<RequireAuth><UploadPage /></RequireAuth>} />
         <Route path="/analysis" element={<RequireAuth><AnalysisPage /></RequireAuth>} />
         <Route path="/comparison/:a/:b" element={<RequireAuth><ComparisonPage /></RequireAuth>} />

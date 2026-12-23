@@ -24,6 +24,10 @@ class ClearHistoryRequest(BaseModel):
     search: str = Field(default="", max_length=255)
 
 
+class DeleteOneHistoryRequest(BaseModel):
+    confirm_deletion: bool = False
+
+
 def _entry_history(entry: HistoryEntry, db: Session) -> dict:
     evidence = entry.evidence
     analyses = (
@@ -188,3 +192,35 @@ def clear_history(
     ))
     db.commit()
     return {"deleted": len(entries), "evidence_files_deleted": 0}
+
+
+@router.delete("/{entry_id}")
+def delete_single_history_entry(
+    entry_id: int,
+    payload: DeleteOneHistoryRequest,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(require_admin),
+):
+    if not payload.confirm_deletion:
+        raise HTTPException(400, "Explicit history-removal confirmation is required")
+    synchronize_evidence_storage(db)
+    entry = (
+        db.query(HistoryEntry)
+        .join(EvidenceFile, EvidenceFile.id == HistoryEntry.evidence_id)
+        .filter(HistoryEntry.id == entry_id, HistoryEntry.deleted_at.is_(None))
+        .filter(EvidenceFile.storage_status == "active")
+        .first()
+    )
+    if entry is None:
+        raise HTTPException(404, "History record was not found")
+
+    entry.deleted_at = datetime.now(timezone.utc)
+    db.add(AuditLog(
+        action="history_entry_deleted",
+        details=(
+            f"Deleted history entry {entry_id}; original evidence files were retained; "
+            f"administrator={actor.username}"
+        ),
+    ))
+    db.commit()
+    return {"deleted": 1, "evidence_files_deleted": 0}
